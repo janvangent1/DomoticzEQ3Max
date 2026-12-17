@@ -1,8 +1,15 @@
 """
-<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.6.7" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
+<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.9.0" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
     <params>
         <param field="Address" label="Cube address" width="110px" required="true" default="192.168.0.1"/>
         <param field="Port" label="Cube port" width="50px" required="true" default="62910"/>
+        <param field="Connection" label="Connection to Cube" width="400px" required="true">
+            <options>
+                <option label="Connect for every update" value="Periodic" default="true"/>
+                <option label="Stay connected (MAX! software cannot connect)" value="Permanent"/>
+                <option label="Off, to use the MAX! software (no heating control)" value="Off"/>
+            </options>
+        </param>
         <param field="Mode1" label="Valve positions" width="230px" required="true">
             <options>
                 <option label="Do not create/delete if present" value="False"/>
@@ -42,117 +49,208 @@
 """
 
 
-import Domoticz
-import traceback
-import sys
+import glob
+import os
 import time
-import threading
+
+import Domoticz
 from maxcube.cube import MaxCube
-from maxcube.connection import MaxCubeConnection
+from maxcube.connection import MaxCubeConnection, MaxCubePermanentConnection
+
+# Switch heat demand off when the Cube has given no data for this long
+CUBE_LOST_MINUTES = 30
+# Repeat the warning that the connection is switched off in the settings
+OFF_REPEAT_SECONDS = 3600
+# A device problem must be seen in this many reads in a row before the alarm, then repeat it daily
+PROBLEM_READS = 2
+PROBLEM_REPEAT_SECONDS = 24 * 3600
+# Retry a setpoint or mode that the Cube did not confirm: every 2 minutes, for an hour
+COMMAND_RETRY_SECONDS = 120
+COMMAND_MAX_ATTEMPTS = 30
+
+# Number of versions of the Cube configuration to keep in the folder "backups"
+BACKUPS_TO_KEEP = 20
+
+MODES = {0: (0, "Auto"), 10: (1, "Manual"), 20: (2, "Vacation"), 30: (3, "Boost")}
+
 
 class BasePlugin:
     enabled = False
     def __init__(self):
-        self.command_lock = False  # Simple lock to prevent concurrent commands
-        self.last_command_time = 0  # Track last command time for delays
-        self.thread_health = {
-            'last_heartbeat': 0,
-            'heartbeat_count': 0,
-            'error_count': 0,
-            'last_error': None,
-            'connection_failures': 0,
-            'command_failures': 0
-        }
-        self.start_time = time.time()
-        return
+        self.devicesReady = False   # device setup needs one successful read of the Cube
+        self.RoomHasThermostat = []
+        self.connectionMode = "Periodic"
+        self.connection = None      # only used for a permanent connection
+        self.offWarned = None
+        self.lastGoodRead = time.monotonic()
+        self.cubeFailures = 0
+        self.problems = {}          # rf address -> problem being followed
+        self.savedConfig = None     # configuration in the newest backup
+        self.backupError = None
+        self.pending = {}           # unit -> command not yet confirmed by the Cube
 
-    def log_thread_health(self, operation):
-        """Log detailed thread health information"""
-        current_time = time.time()
-        uptime = current_time - self.start_time
-        
-        Domoticz.Debug("=== THREAD HEALTH DIAGNOSTIC ===")
-        Domoticz.Debug("Operation: " + operation)
-        Domoticz.Debug("Uptime: " + str(int(uptime)) + " seconds")
-        Domoticz.Debug("Heartbeat Count: " + str(self.thread_health['heartbeat_count']))
-        Domoticz.Debug("Error Count: " + str(self.thread_health['error_count']))
-        Domoticz.Debug("Connection Failures: " + str(self.thread_health['connection_failures']))
-        Domoticz.Debug("Command Failures: " + str(self.thread_health['command_failures']))
-        Domoticz.Debug("Command Lock: " + str(self.command_lock))
-        Domoticz.Debug("Last Command Time: " + str(self.last_command_time))
-        Domoticz.Debug("Thread ID: " + str(threading.current_thread().ident))
-        Domoticz.Debug("Thread Name: " + str(threading.current_thread().name))
-        if self.thread_health['last_error']:
-            Domoticz.Debug("Last Error: " + str(self.thread_health['last_error']))
-        Domoticz.Debug("================================")
 
-    def log_detailed_error(self, error, context=""):
-        """Log detailed error information with stack trace"""
-        self.thread_health['error_count'] += 1
-        self.thread_health['last_error'] = str(error)
-        
-        Domoticz.Error("=== DETAILED ERROR REPORT ===")
-        Domoticz.Error("Context: " + context)
-        Domoticz.Error("Error Type: " + str(type(error).__name__))
-        Domoticz.Error("Error Message: " + str(error))
-        Domoticz.Error("Thread ID: " + str(threading.current_thread().ident))
-        Domoticz.Error("Thread Name: " + str(threading.current_thread().name))
-        
-        # Log stack trace
+    def readCube(self):
+        address, port = Parameters["Address"], int(Parameters["Port"])
+        if self.connectionMode == "Permanent":
+            if self.connection is None:
+                self.connection = MaxCubePermanentConnection(address, port)
+            timesOpened = self.connection.times_opened
+            cube = MaxCube(self.connection)
+            if self.connection.times_opened != timesOpened:
+                Domoticz.Log("Permanent connection to Cube opened")
+        else:
+            cube = MaxCube(MaxCubeConnection(address, port))
+        if not cube.has_status():
+            self.closeConnection()  # a new connection also reads the configuration again
+            raise Exception("Cube answered without any thermostat data, it may have lost its settings (see Restore in the README of this plugin)")
+        return cube
+
+
+    def closeConnection(self):
+        if self.connection is not None:
+            self.connection.close()
+
+
+    def connectionOff(self):
+        # Connection is switched off in the settings, so that the MAX! software can be used
+        now = time.monotonic()
+        minutes = int((now - self.lastGoodRead) / 60)
+        if minutes < CUBE_LOST_MINUTES: return
+        if 255 in Devices and Devices[255].sValue == "On":
+            Devices[255].Update(nValue=0, sValue="Off")
+            Domoticz.Error("ALARM: heat demand switched off, because the connection to the Cube has been off for " + str(minutes) + " min")
+        if self.offWarned is None or now - self.offWarned >= OFF_REPEAT_SECONDS:
+            self.offWarned = now
+            Domoticz.Error("ALARM: the connection to the Cube is switched off in the plugin settings, so there is no heating control")
+
+
+    def cubeFailed(self, e):
+        self.cubeFailures += 1
+        minutes = int((time.monotonic() - self.lastGoodRead) / 60)
+        limit = max(CUBE_LOST_MINUTES, 2 * int(Parameters["Mode5"]) // 60)
+        Domoticz.Error("ALARM: no data from Cube " + Parameters["Address"] + ":" + Parameters["Port"] + " for " + str(minutes) + " min: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
+        if 255 in Devices and Devices[255].sValue == "On":
+            if minutes >= limit:
+                Devices[255].Update(nValue=0, sValue="Off")
+                Domoticz.Error("ALARM: heat demand switched off, because the Cube gave no data for " + str(minutes) + " min")
+            else:
+                Domoticz.Error("Heat demand stays on for now, it is switched off after " + str(limit) + " min without data")
+
+
+    def cubeWorks(self):
+        if self.cubeFailures > 0:
+            minutes = int((time.monotonic() - self.lastGoodRead) / 60)
+            Domoticz.Status("Recovered: Cube gives data again after " + str(minutes) + " min")
+        self.cubeFailures = 0
+        self.lastGoodRead = time.monotonic()
+
+
+    def backupConfig(self, cube):
+        # Save the Cube configuration when it differs from the newest backup. Never let this stop the heating.
         try:
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            if exc_traceback:
-                Domoticz.Error("Stack Trace:")
-                for line in traceback.format_tb(exc_traceback):
-                    Domoticz.Error("  " + line.strip())
+            def configOf(text):
+                return [line.strip() for line in text.splitlines() if line[:2] in ("M:", "C:")]
+            folder = os.path.join(Parameters["HomeFolder"], "backups")
+            config = configOf(cube.raw)
+            if self.savedConfig is None:
+                files = sorted(glob.glob(os.path.join(folder, "cube_*.txt")))
+                if files:
+                    with open(files[-1], encoding="utf-8") as f: self.savedConfig = configOf(f.read())
+            if config == self.savedConfig: return
+
+            os.makedirs(folder, exist_ok=True)
+            os.chmod(folder, 0o755)  # Domoticz's umask makes it root-only; cube_restore.py runs as a normal user
+            name = os.path.join(folder, "cube_" + time.strftime("%Y-%m-%d_%H%M%S") + ".txt")
+            with open(name + ".tmp", "w", encoding="utf-8") as f: f.write("\n".join(cube.raw.split("\r\n")))
+            os.chmod(name + ".tmp", 0o644)  # Domoticz runs as root, but other users must be able to copy it
+            os.replace(name + ".tmp", name)
+            self.savedConfig = config
+            self.backupError = None
+            Domoticz.Status("Cube configuration with " + str(len(cube.devices)) + " devices saved in " + name)
+            for old in sorted(glob.glob(os.path.join(folder, "cube_*.txt")))[:-BACKUPS_TO_KEEP]: os.remove(old)
         except Exception as e:
-            Domoticz.Error("Could not capture stack trace: " + str(e))
-        
-        Domoticz.Error("=============================")
+            if self.backupError != str(type(e)):  # report it once, not at every update
+                self.backupError = str(type(e))
+                Domoticz.Error("Could not save the Cube configuration: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
 
-    def safe_cube_command(self, command_func, *args, **kwargs):
-        """Execute cube commands safely with delays and retry logic"""
-        import time
-        
-        # Wait if another command is in progress
-        while self.command_lock:
-            Domoticz.Debug("Waiting for previous command to complete...")
-            time.sleep(0.5)
-        
-        # Set lock
-        self.command_lock = True
-        
+
+    def checkProblems(self, cube):
+        # Report devices that are silent, out of radio contact or have a low battery
+        now = time.monotonic()
+        for EQ3device in cube.devices:
+            rf = EQ3device.rf_address
+            if rf is None: continue
+            if not EQ3device.reported and not EQ3device.linked:
+                reason = "is not linked with the Cube any more, its values in Domoticz are old (pair it again with the MAX! software)"
+            elif not EQ3device.reported:
+                reason = "sends no data to the Cube, its values in Domoticz are old (check the batteries)"
+            else:
+                reasons = []
+                if EQ3device.link_error: reasons.append("has no radio contact with the Cube")
+                if EQ3device.battery: reasons.append("has a low battery")
+                reason = " and ".join(reasons)
+
+            room = cube.room_by_id(EQ3device.room_id)
+            label = "'" + str(EQ3device.name).strip() + "' in room '" + str(room.name if room else "Unknown") + "' (" + rf + ")"
+            problem = self.problems.get(rf)
+            if not reason:
+                if problem:
+                    if problem["alarmed"] is not None: Domoticz.Status("Recovered: " + label + " is OK again")
+                    del self.problems[rf]
+                continue
+            if problem is None:
+                problem = self.problems[rf] = {"reason": reason, "reads": 0, "alarmed": None}
+            if problem["reason"] != reason:
+                problem["reason"] = reason
+                problem["reads"] = 0
+            problem["reads"] += 1
+            if problem["reads"] == PROBLEM_READS or (problem["reads"] > PROBLEM_READS and now - problem["alarmed"] >= PROBLEM_REPEAT_SECONDS):
+                Domoticz.Error("ALARM: " + label + " " + reason)
+                problem["alarmed"] = now
+
+
+    def sendCommand(self, Unit):
+        # Send a pending setpoint or mode; it stays pending until the Cube confirms it
+        command = self.pending[Unit]
+        if Unit not in Devices:
+            del self.pending[Unit]
+            return
+        command["attempts"] += 1
+        what = command["text"] + " for " + Devices[Unit].Name
         try:
-            # Add delay between commands (minimum 2 seconds)
-            current_time = time.time()
-            if self.last_command_time > 0:
-                time_since_last = current_time - self.last_command_time
-                if time_since_last < 2.0:
-                    delay = 2.0 - time_since_last
-                    Domoticz.Debug("Waiting " + str(delay) + " seconds before next command...")
-                    time.sleep(delay)
-            
-            # Execute the command with retry logic
-            max_retries = 3
-            for attempt in range(max_retries):
-                try:
-                    Domoticz.Debug("Executing cube command (attempt " + str(attempt + 1) + "/" + str(max_retries) + ")")
-                    result = command_func(*args, **kwargs)
-                    self.last_command_time = time.time()
-                    return result
-                except Exception as e:
-                    self.thread_health['command_failures'] += 1
-                    if attempt < max_retries - 1:
-                        Domoticz.Error("Command failed (attempt " + str(attempt + 1) + "): " + str(e) + " - Retrying...")
-                        self.log_detailed_error(e, "Command retry attempt " + str(attempt + 1))
-                        time.sleep(1)  # Wait before retry
-                    else:
-                        Domoticz.Error("Command failed after " + str(max_retries) + " attempts: " + str(e))
-                        self.log_detailed_error(e, "Command failed after all retries")
-                        raise
-        finally:
-            # Always release the lock
-            self.command_lock = False
+            cube = self.readCube()
+            EQ3device = cube.device_by_rf(Devices[Unit].DeviceID)
+            if EQ3device is None:
+                raise Exception("device is not known by the Cube")
+            if command["mode"] is None:
+                cube.set_target_temperature(EQ3device, command["level"])
+            else:
+                cube.set_mode(EQ3device, command["mode"])
+        except Exception as e:
+            attempts = command["attempts"]
+            reason = str(e) + " (Type: " + str(type(e).__name__) + ")"
+            if attempts >= COMMAND_MAX_ATTEMPTS:
+                del self.pending[Unit]
+                Domoticz.Error("ALARM: gave up on " + what + " after " + str(attempts) + " attempts: " + reason)
+                return
+            command["next"] = time.monotonic() + COMMAND_RETRY_SECONDS
+            if attempts % 5 == 1:
+                Domoticz.Error("ALARM: " + what + " was not confirmed, attempt " + str(attempts) + ": " + reason + ". Retrying every " + str(COMMAND_RETRY_SECONDS // 60) + " minutes.")
+            return
+        del self.pending[Unit]
+        Devices[Unit].Update(nValue=0, sValue=str(command["level"]))
+        Devices[Unit].Refresh()
+        if command["attempts"] > 1:
+            Domoticz.Status("Recovered: " + what + " confirmed by the Cube after " + str(command["attempts"]) + " attempts")
+
+
+    def retryCommands(self):
+        # One per heartbeat, to keep the plugin responsive
+        for Unit in list(self.pending):
+            if time.monotonic() >= self.pending[Unit]["next"]:
+                self.sendCommand(Unit)
+                return
 
 
     def CheckDevice(self, name, deviceid, typename):
@@ -225,17 +323,13 @@ class BasePlugin:
             if typename == "Valve":
                 if EQ3device.battery is not None: battery = 100-int(EQ3device.battery)*100
                 devicetype = 243
-                if EQ3device.valve_position is not None:
-                    svalue = str(EQ3device.valve_position)
-                else:
-                    svalue = "0"
+                if EQ3device.valve_position is None: return
+                svalue = str(EQ3device.valve_position)
             elif typename == "Thermostat":
                 if EQ3device.battery is not None: battery = 100-int(EQ3device.battery)*100
                 devicetype = 242
-                if EQ3device.target_temperature is not None:
-                    svalue = str(EQ3device.target_temperature)
-                else:
-                    svalue = "20.0"
+                if EQ3device.target_temperature is None: return
+                svalue = str(EQ3device.target_temperature)
             elif typename == "Temperature":
                 devicetype = 80
                 if EQ3device.actual_temperature is not None:
@@ -244,11 +338,8 @@ class BasePlugin:
                     return  # Skip update if temperature is not available
             elif typename == "Mode":
                 devicetype = 244
-                if EQ3device.mode is not None:
-                    svalue = str(EQ3device.mode * 10)
-                else:
-                    # Default to Auto mode (0) if mode is None
-                    svalue = "0"    
+                if EQ3device.mode is None: return
+                svalue = str(EQ3device.mode * 10)
             elif typename == "Contact":
                 if EQ3device.battery is not None: battery = 100-int(EQ3device.battery)*100
                 devicetype = 244
@@ -258,7 +349,7 @@ class BasePlugin:
                     svalue = "On"
                     nvalue = 1
                 else:
-                    svalue = "Off"  # Default to closed if is_open is None
+                    return  # Skip update if the state is not known
             else:
                 # Unknown device type - skip
                 Domoticz.Debug("Unknown device type: " + typename)
@@ -269,13 +360,13 @@ class BasePlugin:
                 return  # Skip if device has no RF address
             for DOMdevice in Devices:
                 if Devices[DOMdevice].Type == devicetype and Devices[DOMdevice].DeviceID == EQ3device.rf_address: # Found!
-                    if Devices[DOMdevice].sValue != svalue:
+                    batteryChanged = battery != 255 and Devices[DOMdevice].BatteryLevel != battery
+                    if Devices[DOMdevice].sValue != svalue or batteryChanged:
                         Domoticz.Log(typename + " (" + Devices[DOMdevice].Name + ")")
                         Devices[DOMdevice].Update(nValue=nvalue, sValue=svalue, BatteryLevel=battery)
                     break
         except Exception as e:
             Domoticz.Error("Error updating device " + typename + " for " + str(EQ3device.rf_address) + ": " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-            self.log_detailed_error(e, "UpdateDevice error for " + typename + " device " + str(EQ3device.rf_address))
 
 
     def onStart(self):
@@ -290,153 +381,115 @@ class BasePlugin:
                 Domoticz.Debugging(2)
                 Domoticz.Debug("Debugging mode activated")
 
+            self.connectionMode = Parameters.get("Connection") or "Periodic"
+            if self.connectionMode == "Off":
+                Domoticz.Status("Connection to the Cube is switched off in the settings. Heat demand goes off after " + str(CUBE_LOST_MINUTES) + " min")
+                return
+
             # Read Cube for intialization of devices
             Domoticz.Debug("Reading e-Q3 MAX! devices from Cube...")
             try:
-                cube = MaxCube(MaxCubeConnection(Parameters["Address"], int(Parameters["Port"])))
+                cube = self.readCube()
                 Domoticz.Debug("Successfully connected to MAX! Cube during startup")
             except Exception as e:
                 Domoticz.Error("Error connecting to Cube during startup: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                Domoticz.Error("Cube Address: " + Parameters["Address"] + ", Port: " + Parameters["Port"])
+                Domoticz.Error("Cube Address: " + Parameters["Address"] + ", Port: " + Parameters["Port"] + ". Devices are set up as soon as the Cube answers.")
                 return
-            
-            # Check which rooms have a wall mounterd thermostat
-            max_room = 0
-            for room in cube.rooms:
-                if room.id is not None and room.id > max_room: max_room = room.id
-            Domoticz.Debug("Number of rooms found: " + str((len(cube.rooms))) + " (highest number: " + str(max_room) + ")")
-            self.RoomHasThermostat=[False] * (max_room+1)
-            for EQ3device in cube.devices:
-                if cube.is_wallthermostat(EQ3device) and EQ3device.room_id is not None:
-                    self.RoomHasThermostat[EQ3device.room_id] = True
-                    room = cube.room_by_id(EQ3device.room_id)
-                    room_name = room.name if room and room.name else "Unknown"
-                    Domoticz.Debug("Room " + str(EQ3device.room_id) + " (" + room_name + ") has a thermostat")
+            self.cubeWorks()
+            self.setupDevices(cube)
 
-            # Create or delete devices if necessary
-            for EQ3device in cube.devices:
-                # Skip devices with missing essential attributes
-                if EQ3device.rf_address is None or EQ3device.name is None or EQ3device.room_id is None:
-                    Domoticz.Debug("Skipping device with missing attributes: rf_address=" + str(EQ3device.rf_address) + ", name=" + str(EQ3device.name) + ", room_id=" + str(EQ3device.room_id))
-                    continue
-                if cube.is_thermostat(EQ3device):
-                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Valve")
-                    if EQ3device.room_id is not None and not self.RoomHasThermostat[EQ3device.room_id]:
-                        self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Thermostat")
-                        self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Temperature")
-                        self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Mode")
-                elif cube.is_wallthermostat(EQ3device):
-                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Thermostat")
-                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Temperature")
-                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Mode")
-                elif cube.is_windowshutter(EQ3device):
-                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Contact")
-
-            # Create or delete heat demand switch if necessary
-            if Parameters["Mode3"] == "True" and 255 not in Devices:
-                Domoticz.Device(Name="Heat demand", Unit=255, TypeName="Switch", Image=9, Used=1).Create()
-                if 255 not in Devices:
-                    Domoticz.Error("Heat demand switch could not be created. Is 'Accept new Hardware Devices' enabled under Settings?")
-                else:
-                    Domoticz.Log("Created device '" + Parameters["Name"] + " - Heat demand'") 
-                    Devices[255].Update(nValue=0, sValue="Off")
-            elif Parameters["Mode3"] == "False" and 255 in Devices:
-                Devices[255].Delete()
-                Domoticz.Log("Deleted heat demand switch")
-            
         except Exception as e:
             Domoticz.Error("Critical error in onStart: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
             Domoticz.Error("Plugin initialization failed - check MAX! Cube connection")
-            self.log_detailed_error(e, "Critical onStart error - plugin initialization failed")
 
- 
+
+    def setupDevices(self, cube):
+        # Check which rooms have a wall mounterd thermostat
+        max_room = 0
+        for room in cube.rooms:
+            if room.id is not None and room.id > max_room: max_room = room.id
+        Domoticz.Debug("Number of rooms found: " + str((len(cube.rooms))) + " (highest number: " + str(max_room) + ")")
+        self.RoomHasThermostat=[False] * (max_room+1)
+        for EQ3device in cube.devices:
+            if cube.is_wallthermostat(EQ3device) and EQ3device.room_id is not None:
+                self.RoomHasThermostat[EQ3device.room_id] = True
+                room = cube.room_by_id(EQ3device.room_id)
+                room_name = room.name if room and room.name else "Unknown"
+                Domoticz.Debug("Room " + str(EQ3device.room_id) + " (" + room_name + ") has a thermostat")
+
+        # Create or delete devices if necessary
+        for EQ3device in cube.devices:
+            # Skip devices with missing essential attributes
+            if EQ3device.rf_address is None or EQ3device.name is None or EQ3device.room_id is None:
+                Domoticz.Debug("Skipping device with missing attributes: rf_address=" + str(EQ3device.rf_address) + ", name=" + str(EQ3device.name) + ", room_id=" + str(EQ3device.room_id))
+                continue
+            if cube.is_thermostat(EQ3device):
+                self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Valve")
+                if EQ3device.room_id is not None and not self.RoomHasThermostat[EQ3device.room_id]:
+                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Thermostat")
+                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Temperature")
+                    self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Mode")
+            elif cube.is_wallthermostat(EQ3device):
+                self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Thermostat")
+                self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Temperature")
+                self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Mode")
+            elif cube.is_windowshutter(EQ3device):
+                self.CheckDevice(EQ3device.name, EQ3device.rf_address, "Contact")
+
+        # Create or delete heat demand switch if necessary
+        if Parameters["Mode3"] == "True" and 255 not in Devices:
+            Domoticz.Device(Name="Heat demand", Unit=255, TypeName="Switch", Image=9, Used=1).Create()
+            if 255 not in Devices:
+                Domoticz.Error("Heat demand switch could not be created. Is 'Accept new Hardware Devices' enabled under Settings?")
+            else:
+                Domoticz.Log("Created device '" + Parameters["Name"] + " - Heat demand'") 
+                Devices[255].Update(nValue=0, sValue="Off")
+        elif Parameters["Mode3"] == "False" and 255 in Devices:
+            Devices[255].Delete()
+            Domoticz.Log("Deleted heat demand switch")
+        self.devicesReady = True
+
+
+    def onStop(self):
+        self.closeConnection()
+
+
     def onCommand(self, Unit, Command, Level, Hue):
         try:
+            if self.connectionMode == "Off":
+                Domoticz.Error("Command for " + Devices[Unit].Name + " not sent: the connection to the Cube is switched off in the plugin settings")
+                return
+            Type, SubType = Devices[Unit].Type, Devices[Unit].SubType
+            # A value equal to the old one still counts when another command is waiting for a retry
+            changed = Devices[Unit].sValue != str(Level) or Unit in self.pending
+
             # Update commands for thermostats
-            if Devices[Unit].Type == 242 and Devices[Unit].sValue != str(Level):
+            if Type == 242 and changed:
                 Domoticz.Log("Setpoint changed for " + Devices[Unit].Name + ". New setpoint: " + str(Level))
-                
-                def set_temperature_command():
-                    cube = MaxCube(MaxCubeConnection(Parameters["Address"], int(Parameters["Port"])))
-                    for EQ3device in cube.devices:
-                        if EQ3device.rf_address is not None and Devices[Unit].DeviceID == EQ3device.rf_address:
-                            cube.set_target_temperature(EQ3device, Level)
-                            return True
-                    return False
-                
-                try:
-                    success = self.safe_cube_command(set_temperature_command)
-                    if success:
-                        Devices[Unit].Update(nValue=0, sValue=str(Level))
-                        Devices[Unit].Refresh()
-                        Domoticz.Log("Successfully updated setpoint for " + Devices[Unit].Name)
-                    else:
-                        Domoticz.Error("Device not found for setpoint command: " + Devices[Unit].Name)
-                except Exception as e:
-                    Domoticz.Error("Error executing setpoint command: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                    self.log_detailed_error(e, "Setpoint command execution error")
-                    return
+                self.pending[Unit] = {"level": Level, "mode": None, "text": "setpoint " + str(Level), "attempts": 0, "next": 0}
+                self.sendCommand(Unit)
 
             # Update commands for mode switches
-            if Devices[Unit].Type == 244 and Devices[Unit].SubType == 62 and Devices[Unit].sValue != str(Level):
-                if Level == 00:
-                    mode = 0
-                    mode_text = "Auto"
-                elif Level == 10:
-                    mode = 1
-                    mode_text = "Manual"
-                elif Level == 20:
-                    mode = 2
-                    mode_text = "Vacation"
-                elif Level == 30:
-                    mode = 3
-                    mode_text = "Boost"
-                else:
-                    Domoticz.Error("Unknown mode level: " + str(Level))
-                    return
-                    
+            elif Type == 244 and SubType == 62 and changed:
+                mode, mode_text = MODES[int(Level)]
                 Domoticz.Log("Mode changed for " + Devices[Unit].Name + ". New mode: " + mode_text)
-                
-                def set_mode_command():
-                    cube = MaxCube(MaxCubeConnection(Parameters["Address"], int(Parameters["Port"])))
-                    for EQ3device in cube.devices:
-                        if EQ3device.rf_address is not None and Devices[Unit].DeviceID == EQ3device.rf_address:
-                            cube.set_mode(EQ3device, mode)
-                            return True
-                    return False
-                
-                try:
-                    success = self.safe_cube_command(set_mode_command)
-                    if success:
-                        Devices[Unit].Update(nValue=0, sValue=str(Level))
-                        Devices[Unit].Refresh()
-                        Domoticz.Log("Successfully updated mode for " + Devices[Unit].Name)
-                    else:
-                        Domoticz.Error("Device not found for mode command: " + Devices[Unit].Name)
-                except Exception as e:
-                    Domoticz.Error("Error executing mode command: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                    self.log_detailed_error(e, "Mode command execution error")
-                    return
-                        
+                self.pending[Unit] = {"level": Level, "mode": mode, "text": "mode " + mode_text, "attempts": 0, "next": 0}
+                self.sendCommand(Unit)
+
         except Exception as e:
             Domoticz.Error("Error in onCommand for Unit " + str(Unit) + ": " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-            self.log_detailed_error(e, "onCommand error for Unit " + str(Unit))
 
 
     def onHeartbeat(self):
         try:
-            # Update thread health tracking
-            self.thread_health['last_heartbeat'] = time.time()
-            self.thread_health['heartbeat_count'] += 1
-            
-            # Log thread health every 10 heartbeats for monitoring
-            if self.thread_health['heartbeat_count'] % 10 == 0:
-                self.log_thread_health("Heartbeat #" + str(self.thread_health['heartbeat_count']))
-            
+            if self.connectionMode == "Off":
+                self.connectionOff()
+                return
             #Cancel the rest of this function if this heartbeat needs to be skipped
             if self.beats < self.skipbeats:
                 Domoticz.Debug("Skipping heartbeat: " + str(self.beats))
                 self.beats += 1
+                self.retryCommands()
                 return
             self.beats=1
 
@@ -445,19 +498,19 @@ class BasePlugin:
             # Read data from Cube
             Domoticz.Debug("Reading e-Q3 MAX! devices from Cube...")
             try:
-                # Use safe connection with timeout
-                def read_cube_data():
-                    cube = MaxCube(MaxCubeConnection(Parameters["Address"], int(Parameters["Port"])))
-                    return cube
-                
-                cube = self.safe_cube_command(read_cube_data)
-                Domoticz.Debug("Successfully connected to MAX! Cube")
+                cube = self.readCube()
+                if self.connectionMode == "Permanent":
+                    Domoticz.Debug("Read MAX! Cube over the open connection")
+                else:
+                    Domoticz.Debug("Successfully connected to MAX! Cube")
             except Exception as e:
-                self.thread_health['connection_failures'] += 1
-                Domoticz.Error("Error connecting to Cube: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                Domoticz.Error("Cube Address: " + Parameters["Address"] + ", Port: " + Parameters["Port"])
-                self.log_detailed_error(e, "Cube connection failure")
+                self.cubeFailed(e)
                 return
+            self.cubeWorks()
+            if not self.devicesReady:
+                self.setupDevices(cube)
+            self.backupConfig(cube)
+            self.checkProblems(cube)
 
             # Update devices in Domoticz
             Domoticz.Debug("Processing " + str(len(cube.devices)) + " devices from MAX! Cube")
@@ -494,7 +547,6 @@ class BasePlugin:
                         
                 except Exception as e:
                     Domoticz.Error("Error processing device " + str(EQ3device.rf_address) + ": " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                    self.log_detailed_error(e, "Device processing error for " + str(EQ3device.rf_address))
                     continue
 
             # Update heat demand switch if necessary
@@ -512,12 +564,6 @@ class BasePlugin:
         except Exception as e:
             Domoticz.Error("Critical error in onHeartbeat: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
             Domoticz.Error("Heartbeat will be retried on next cycle")
-            self.log_detailed_error(e, "Critical onHeartbeat error - thread may crash")
-            
-            # Log final thread health before potential crash
-            Domoticz.Error("=== THREAD STATE BEFORE POTENTIAL CRASH ===")
-            self.log_thread_health("Critical error occurred")
-            Domoticz.Error("==========================================")
 
 
 global _plugin
@@ -526,6 +572,10 @@ _plugin = BasePlugin()
 def onStart():
     global _plugin
     _plugin.onStart()
+
+def onStop():
+    global _plugin
+    _plugin.onStop()
 
 def onCommand(Unit, Command, Level, Hue):
     global _plugin

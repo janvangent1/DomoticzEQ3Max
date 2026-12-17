@@ -10,6 +10,32 @@ The following features are currently impemented:
 * An optional "heat demand" switch is turned on when at least one of the valves is open (percentage can be configured). This switch can be used in your own scripts to control your boiler.
 * Thermostats, temperature sensors and door/window switches are always created. Valve positions and thermostat mode switches are optional. Note that, even if you choose to not create the valve position devices, the heat demand switch will still function!
 
+## Alarms and retries (0.7.0)
+Problems are written to the Domoticz log as errors starting with `ALARM:`, followed by `Recovered:` when they are solved.
+* Devices that send no data, have no radio contact with the Cube or have a low battery are reported after two reads, and then once a day. Their last real values stay in Domoticz; no default values are filled in.
+* If the Cube gives no data for 30 minutes, the heat demand switch is turned off.
+* A new setpoint or mode is only shown as set when the Cube confirms it. Otherwise it is retried every 2 minutes for one hour.
+* If the Cube cannot be reached when Domoticz starts, the devices are set up as soon as it answers.
+
+## Connection to the Cube (0.8.0)
+The Cube accepts one connection at a time. Choose with "Connection to Cube":
+* **Connect for every update**: connects, reads and disconnects every time (default, as in older versions).
+* **Stay connected**: opens one connection and keeps it. A lost connection is opened again by itself. The MAX! software cannot connect in this mode.
+* **Off**: never connects, so that the MAX! software can be used. There is no heating control: after 30 minutes the heat demand switch is turned off and an alarm is logged every hour.
+
+## Backup and restore of the Cube (0.9.0)
+The plugin saves the configuration of the Cube in the folder `backups` whenever it changes, and keeps the last 20 versions.
+
+If the Cube loses its settings, set "Connection to Cube" to Off, go to the plugin folder and run:
+
+`python3 cube_restore.py check <ip address of the Cube>`
+
+This only reads, and tells which of these applies:
+* **The room list is lost, but the links with the devices are still there.** Replace `check` by `write` to put the room list back. Nothing has to be paired again.
+* **The links are lost (factory defaults).** No backup can restore them: pair the devices again with the MAX! software. The tool lists every device with its room, name and serial number.
+
+`python3 cube_restore.py show` lists the contents of the newest backup. An older backup can be given as last argument.
+
 ## Installation
 One of the easiest ways to install the plugin is by entering the following commands in a terminal to your machine running Domoticz (at least if this machine is a Raspberry Pi or something similar):
 

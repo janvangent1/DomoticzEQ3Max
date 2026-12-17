@@ -21,3 +21,6 @@ class MaxDevice(object):
         self.name = None
         self.serial = None
         self.battery = None
+        self.reported = False  # True when the Cube has status data for this device
+        self.link_error = None
+        self.linked = False  # True when the Cube has a configuration record (C message) for this device

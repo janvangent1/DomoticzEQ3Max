@@ -21,6 +21,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+class MaxCubeCommandError(Exception):
+    """The Cube did not confirm a command."""
+
+
 class MaxCube(MaxDevice):
     def __init__(self, connection):
         super(MaxCube, self).__init__()
@@ -28,6 +32,7 @@ class MaxCube(MaxDevice):
         self.name = 'Cube'
         self.type = MAX_CUBE
         self.firmware_version = None
+        self.raw = ''  # everything the Cube sent at the last update
         self.devices = []
         self.rooms = []
         self.init()
@@ -65,8 +70,12 @@ class MaxCube(MaxDevice):
     def update(self):
         self.connection.connect()
         response = self.connection.response
+        self.raw = response
         self.parse_response(response)
         self.connection.disconnect()
+
+    def has_status(self):
+        return any(device.reported for device in self.devices)
 
     def get_devices(self):
         return self.devices
@@ -123,6 +132,8 @@ class MaxCube(MaxDevice):
         device_type = data[4]
 
         device = self.device_by_rf(device_rf_address)
+        if device:
+            device.linked = True
 
         if device and self.is_thermostat(device):
             device.comfort_temperature = data[18] / 2.0
@@ -218,6 +229,8 @@ class MaxCube(MaxDevice):
             if device:
                 bits1, bits2 = struct.unpack('BB', bytearray(data[pos + 5: pos + 7]))
                 device.battery = self.resolve_device_battery(bits2)
+                device.link_error = bool(bits2 & 0x40)
+                device.reported = True
 
             # Thermostat or Wall Thermostat
             if device and (self.is_thermostat(device) or self.is_wallthermostat(device)):
@@ -255,8 +268,7 @@ class MaxCube(MaxDevice):
             logger.error('%s is no (wall-)thermostat!', thermostat.rf_address)
             return
 
-        # Use current mode or default to automatic if mode is None
-        mode = thermostat.mode if thermostat.mode is not None else MAX_DEVICE_MODE_AUTOMATIC
+        mode = self.known_in_room(thermostat, 'mode', MAX_DEVICE_MODE_AUTOMATIC)
         self.set_temperature_mode(thermostat, temperature, mode)
 
     def set_mode(self, thermostat, mode):
@@ -264,9 +276,30 @@ class MaxCube(MaxDevice):
             logger.error('%s is no (wall-)thermostat!', thermostat.rf_address)
             return
 
-        # Use current target temperature or default to 20.0 if target_temperature is None
-        temperature = thermostat.target_temperature if thermostat.target_temperature is not None else 20.0
+        temperature = self.known_in_room(thermostat, 'target_temperature', 20.0)
         self.set_temperature_mode(thermostat, temperature, mode)
+
+    def known_in_room(self, thermostat, attribute, default):
+        """Value of this device or, if it is silent, of another device in the same room."""
+        for device in [thermostat] + [d for d in self.devices if d.room_id == thermostat.room_id]:
+            value = getattr(device, attribute, None)
+            if value is not None:
+                return value
+        return default
+
+    @classmethod
+    def check_command_reply(cls, response):
+        """Reply is S:<duty cycle, hex>,<0=processed 1=discarded>,<free memory slots, hex>"""
+        for line in (response or '').splitlines():
+            if line.startswith('S:'):
+                fields = line[2:].strip().split(',')
+                if len(fields) == 3 and fields[1] == '0':
+                    return
+                if len(fields) == 3 and fields[1] == '1':
+                    raise MaxCubeCommandError('Cube refused the command (radio time used: %d%%, free memory slots: %d)'
+                                              % (int(fields[0], 16), int(fields[2], 16)))
+                raise MaxCubeCommandError('unexpected answer from Cube: ' + line.strip())
+        raise MaxCubeCommandError('no confirmation from Cube')
 
     def set_temperature_mode(self, thermostat, temperature, mode):
         logger.debug('Setting temperature %s and mode %s on %s!', temperature, mode, thermostat.rf_address)
@@ -277,13 +310,11 @@ class MaxCube(MaxDevice):
 
         rf_address = thermostat.rf_address
         if rf_address is None:
-            logger.error('Thermostat has no RF address!')
-            return
+            raise MaxCubeCommandError('thermostat has no RF address')
         
         room_id = thermostat.room_id
         if room_id is None:
-            logger.error('Thermostat has no room ID!')
-            return
+            raise MaxCubeCommandError('thermostat has no room ID')
             
         room = str(room_id)
         if room_id < 10:
@@ -296,9 +327,15 @@ class MaxCube(MaxDevice):
         logger.debug('Command: ' + command)
 
         self.connection.connect()
-        self.connection.send(command)
-        logger.debug('Response: ' + self.connection.response)
-        self.connection.disconnect()
+        try:
+            self.connection.send(command)
+            logger.debug('Response: ' + self.connection.response)
+            self.check_command_reply(self.connection.response)
+        finally:
+            try:
+                self.connection.disconnect()
+            except Exception as e:
+                logger.debug('Error while disconnecting: ' + str(e))
         thermostat.target_temperature = int(temperature * 2) / 2.0
         thermostat.mode = mode
 
