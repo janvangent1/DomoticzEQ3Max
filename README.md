@@ -36,6 +36,16 @@ This only reads, and tells which of these applies:
 
 `python3 cube_restore.py show` lists the contents of the newest backup. An older backup can be given as last argument.
 
+## A Cube that stops hearing its devices (0.10.0)
+Sometimes the Cube keeps answering, but its radio no longer receives: it passes on exactly the same data every time, so old valve positions can keep the heating on. The plugin notices when the Cube's status data has not changed at all for **2 hours** (normally it changes at least every 70 minutes, also at night). Then:
+1. `ALARM: the Cube has passed on exactly the same data for 120 min` is logged and the heat demand switch is turned off until new data arrives.
+2. With "Stay connected", the plugin closes the connection properly and opens a new one.
+3. If the data is still the same 10 minutes later (or at once with "Connect for every update"), the plugin **restarts the Cube** over the network (UDP port 23272, the same command the MAX! software uses). This is a restart, not a factory reset.
+4. Right after the restart the plugin compares the Cube's pairings with those from before. A Cube can come back with an older device list; every device it has forgotten is reported with `ALARM: after the restart the Cube has forgotten the pairing of ...`. Such a device must be paired again.
+5. When devices report again: `Recovered: the Cube passes on new data again after its restart`. If nothing changes within 15 minutes, the log asks to unplug the Cube's power for 10 seconds. The plugin restarts the Cube at most once every 6 hours.
+
+Just after a restart the Cube lists its devices without any values until each one has reported once, which takes a few minutes. The plugin keeps the last real values in Domoticz meanwhile, and reports a device only if it has not reported after 15 minutes.
+
 ## Installation
 One of the easiest ways to install the plugin is by entering the following commands in a terminal to your machine running Domoticz (at least if this machine is a Raspberry Pi or something similar):
 

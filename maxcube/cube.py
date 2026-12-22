@@ -75,7 +75,9 @@ class MaxCube(MaxDevice):
         self.connection.disconnect()
 
     def has_status(self):
-        return any(device.reported for device in self.devices)
+        # A device the Cube lists but has not heard from yet (just after it started) counts too:
+        # the Cube still has its settings then.
+        return any(device.reported or device.awaiting for device in self.devices)
 
     def get_devices(self):
         return self.devices
@@ -228,6 +230,12 @@ class MaxCube(MaxDevice):
 
             if device:
                 bits1, bits2 = struct.unpack('BB', bytearray(data[pos + 5: pos + 7]))
+                if not bits1 & 0x02:
+                    # "Status initialized" not set: the Cube has not heard from this device since it
+                    # started; the rest of the entry is zeros, so keep the last real values instead.
+                    device.awaiting = True
+                    pos += length + 1
+                    continue
                 device.battery = self.resolve_device_battery(bits2)
                 device.link_error = bool(bits2 & 0x40)
                 device.reported = True

@@ -1,5 +1,5 @@
 """
-<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.9.0" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
+<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.10.0" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
     <params>
         <param field="Address" label="Cube address" width="110px" required="true" default="192.168.0.1"/>
         <param field="Port" label="Cube port" width="50px" required="true" default="62910"/>
@@ -51,6 +51,7 @@
 
 import glob
 import os
+import socket
 import time
 
 import Domoticz
@@ -71,7 +72,46 @@ COMMAND_MAX_ATTEMPTS = 30
 # Number of versions of the Cube configuration to keep in the folder "backups"
 BACKUPS_TO_KEEP = 20
 
+# The Cube's answer normally changes at least every 70 minutes (the longest quiet spell seen, at
+# night, in December 2026). Exactly the same answer for this long means its radio has stopped
+# receiving: heat demand goes off, the plugin opens a new connection and then restarts the Cube.
+FROZEN_SECONDS = 2 * 3600
+# After the new connection, wait this long for new data before restarting the Cube
+RECONNECT_WAIT_SECONDS = 10 * 60
+# After a restart, wait this long for new data before asking for a restart by hand
+RESTART_WAIT_SECONDS = 15 * 60
+# Restart the Cube at most this often: a restart can make the Cube forget pairings
+RESTART_REPEAT_SECONDS = 6 * 3600
+# A device the Cube has not heard from since it started gets this long before its alarm
+AWAITING_SECONDS = 15 * 60
+# The Cube's UDP port for discovery and restart (the MAX! software uses it too)
+CUBE_UDP_PORT = 23272
+
 MODES = {0: (0, "Auto"), 10: (1, "Manual"), 20: (2, "Vacation"), 30: (3, "Boost")}
+
+
+def restartCube(address, serial, timeout=3):
+    """Ask the Cube to restart over UDP: "eQ3Max*", a zero byte, its serial number and "R".
+    Returns True when the Cube confirmed. This is not a factory reset: settings stay."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("", CUBE_UDP_PORT))  # the Cube answers to this port
+        except OSError:
+            pass  # in use: send anyway, only the confirmation is lost
+        s.settimeout(timeout)
+        s.sendto(b"eQ3Max*\x00" + serial.encode("ascii") + b"R", (address, CUBE_UDP_PORT))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data, sender = s.recvfrom(1024)
+            if sender[0] == address and data[:8] == b"eQ3MaxAp" and data[18:20] == b">R":
+                return True
+    except (OSError, socket.timeout):
+        pass
+    finally:
+        s.close()
+    return False
 
 
 class BasePlugin:
@@ -88,6 +128,14 @@ class BasePlugin:
         self.savedConfig = None     # configuration in the newest backup
         self.backupError = None
         self.pending = {}           # unit -> command not yet confirmed by the Cube
+        self.lastStatus = None      # the Cube's last status line (L:)
+        self.statusChangedAt = None # when that line last changed
+        self.frozenStage = None     # None, "reconnected", "restarted" or "gave up"
+        self.stageAt = None
+        self.lastRestart = None
+        self.restartSeen = False    # the first answer after a restart has been read
+        self.devicesBeforeRestart = None
+        self.cubeSerial = None
 
 
     def readCube(self):
@@ -146,6 +194,94 @@ class BasePlugin:
         self.lastGoodRead = time.monotonic()
 
 
+    def checkFrozen(self, cube):
+        """Notice a Cube that keeps passing on exactly the same data: its radio has stopped receiving
+        (seen on 22 Dec 2026). Heat demand goes off; the plugin opens a new connection and, if that
+        does not help, restarts the Cube. The data counts as unfrozen when the status line changes."""
+        now = time.monotonic()
+        lines = cube.raw.splitlines()
+        status = next((line.strip() for line in lines if line.startswith("L:")), None)
+        header = next((line for line in lines if line.startswith("H:")), None)
+        if header:
+            self.cubeSerial = header[2:].split(",")[0].strip()
+
+        if status != self.lastStatus or self.statusChangedAt is None:
+            self.lastStatus, self.statusChangedAt = status, now
+            if self.frozenStage == "restarted" and not self.restartSeen:
+                # First answer after the restart: every device starts without status, so this is not
+                # proof the radio works yet. Check that the Cube still knows all its devices.
+                self.restartSeen = True
+                self.reportLostDevices(cube)
+                return
+            if self.frozenStage is not None:
+                Domoticz.Status("Recovered: the Cube passes on new data again"
+                                + (" after its restart" if self.frozenStage in ("restarted", "gave up") else " over a new connection"))
+                self.frozenStage = None
+            return
+
+        if self.frozenStage is None:
+            if now - self.statusChangedAt < FROZEN_SECONDS: return
+            minutes = int((now - self.statusChangedAt) / 60)
+            Domoticz.Error("ALARM: the Cube has passed on exactly the same data for " + str(minutes) + " min, so it no longer"
+                           " hears the thermostats. Heat demand is switched off until it gives new data.")
+            if self.connectionMode == "Permanent":
+                Domoticz.Error("Opening a new connection to the Cube; if that does not help within "
+                               + str(RECONNECT_WAIT_SECONDS // 60) + " min, the Cube is restarted")
+                self.closeConnection()  # sends q:, so the Cube frees the connection; the next read opens a new one
+                self.frozenStage, self.stageAt = "reconnected", now
+            else:
+                self.restartStep(cube, now)  # every read already uses a new connection
+        elif self.frozenStage == "reconnected" and now - self.stageAt >= RECONNECT_WAIT_SECONDS:
+            self.restartStep(cube, now)
+        elif self.frozenStage == "restarted" and now - self.stageAt >= RESTART_WAIT_SECONDS:
+            Domoticz.Error("ALARM: the Cube still gives the same data " + str(RESTART_WAIT_SECONDS // 60) + " min after its restart."
+                           " Unplug its power for 10 seconds. Heat demand stays off.")
+            self.frozenStage, self.stageAt = "gave up", now
+        elif self.frozenStage == "gave up" and self.lastRestart is not None and now - self.lastRestart >= RESTART_REPEAT_SECONDS:
+            self.restartStep(cube, now)
+
+
+    def restartStep(self, cube, now):
+        if self.lastRestart is not None and now - self.lastRestart < RESTART_REPEAT_SECONDS:
+            Domoticz.Error("ALARM: the Cube was already restarted " + str(int((now - self.lastRestart) / 60)) + " min ago, so it is not"
+                           " restarted again yet. Unplug its power for 10 seconds. Heat demand stays off.")
+            self.frozenStage, self.stageAt = "gave up", now
+            return
+        if not self.cubeSerial:
+            Domoticz.Error("ALARM: the Cube cannot be restarted: its serial number is unknown. Unplug its power for 10 seconds.")
+            self.frozenStage, self.stageAt = "gave up", now
+            return
+        self.devicesBeforeRestart = self.linkedDevices(cube)
+        self.closeConnection()
+        confirmed = restartCube(Parameters["Address"], self.cubeSerial)
+        Domoticz.Error("Restarting the Cube, because it still gives the same data"
+                       + (" (it confirmed)" if confirmed else " (no confirmation received on UDP port " + str(CUBE_UDP_PORT) + ")"))
+        self.lastRestart, self.restartSeen = now, False
+        self.frozenStage, self.stageAt = "restarted", now
+
+
+    @staticmethod
+    def linkedDevices(cube):
+        # rf addresses with a configuration record (C:) in the Cube, i.e. devices paired with it
+        return {line[2:8].upper() for line in cube.raw.splitlines() if line.startswith("C:")}
+
+
+    def reportLostDevices(self, cube):
+        before, self.devicesBeforeRestart = self.devicesBeforeRestart, None
+        if not before: return
+        after = self.linkedDevices(cube)
+        lost = sorted(before - after)
+        if not lost:
+            Domoticz.Status("The Cube restarted and still has all " + str(len(after)) + " pairings")
+            return
+        for rf in lost:
+            device = cube.device_by_rf(rf)
+            room = cube.room_by_id(device.room_id) if device else None
+            label = ("'" + str(device.name).strip() + "' in room '" + str(room.name if room else "Unknown") + "' (" + rf + ")") if device else rf
+            Domoticz.Error("ALARM: after the restart the Cube has forgotten the pairing of " + label
+                           + ". Pair it again (with the MAX! software, or ask for help).")
+
+
     def backupConfig(self, cube):
         # Save the Cube configuration when it differs from the newest backup. Never let this stop the heating.
         try:
@@ -181,7 +317,12 @@ class BasePlugin:
         for EQ3device in cube.devices:
             rf = EQ3device.rf_address
             if rf is None: continue
-            if not EQ3device.reported and not EQ3device.linked:
+            wait = 0  # seconds the problem must last before the alarm, besides PROBLEM_READS
+            if EQ3device.awaiting:
+                # Normal for a few minutes after the Cube started: each device must report once
+                reason = "has not reported to the Cube since the Cube started, its values in Domoticz are old (check the batteries)"
+                wait = AWAITING_SECONDS
+            elif not EQ3device.reported and not EQ3device.linked:
                 reason = "is not linked with the Cube any more, its values in Domoticz are old (pair it again with the MAX! software)"
             elif not EQ3device.reported:
                 reason = "sends no data to the Cube, its values in Domoticz are old (check the batteries)"
@@ -200,12 +341,15 @@ class BasePlugin:
                     del self.problems[rf]
                 continue
             if problem is None:
-                problem = self.problems[rf] = {"reason": reason, "reads": 0, "alarmed": None}
+                problem = self.problems[rf] = {"reason": reason, "reads": 0, "alarmed": None, "since": now}
             if problem["reason"] != reason:
-                problem["reason"] = reason
-                problem["reads"] = 0
+                problem.update(reason=reason, reads=0, alarmed=None, since=now)
             problem["reads"] += 1
-            if problem["reads"] == PROBLEM_READS or (problem["reads"] > PROBLEM_READS and now - problem["alarmed"] >= PROBLEM_REPEAT_SECONDS):
+            if problem["alarmed"] is None:
+                due = problem["reads"] >= PROBLEM_READS and now - problem["since"] >= wait
+            else:
+                due = now - problem["alarmed"] >= PROBLEM_REPEAT_SECONDS
+            if due:
                 Domoticz.Error("ALARM: " + label + " " + reason)
                 problem["alarmed"] = now
 
@@ -511,6 +655,7 @@ class BasePlugin:
                 self.setupDevices(cube)
             self.backupConfig(cube)
             self.checkProblems(cube)
+            self.checkFrozen(cube)
 
             # Update devices in Domoticz
             Domoticz.Debug("Processing " + str(len(cube.devices)) + " devices from MAX! Cube")
@@ -550,6 +695,8 @@ class BasePlugin:
                     continue
 
             # Update heat demand switch if necessary
+            if self.frozenStage is not None:
+                self.HeatDemand = 0  # the valve positions are old: never heat on them
             try:
                 Domoticz.Debug(str(self.HeatDemand) + " valves require heat")
                 if self.HeatDemand > 0 and Parameters["Mode3"] == "True" and 255 in Devices and Devices[255].sValue == "Off":
