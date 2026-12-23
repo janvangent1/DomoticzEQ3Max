@@ -78,7 +78,8 @@ def check(live, backup):
     lost = lost_links(live, backup)
     if lost:
         print("The Cube lost its link with %d of %d devices. A backup cannot restore that." % (len(lost), linked))
-        print("Pair these again with the MAX! software and give them the same room and name:")
+        print("Pair these again: with Restore on the plugin's web page, which also puts back their room, name and settings,")
+        print("or with the MAX! software, giving them the same room and name:")
         for device in lost:
             print("  " + backup.label(device))
         return False

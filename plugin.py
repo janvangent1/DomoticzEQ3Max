@@ -1,7 +1,16 @@
 """
-<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.10.0" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
+<plugin key="eq3max" name="eQ-3 MAX!" author="janvangent1" version="0.11.0" wikilink="https://github.com/janvangent1/DomoticzEQ3Max" externallink="https://github.com/janvangent1/DomoticzEQ3Max">
+    <description>
+        <h2>eQ-3 MAX!</h2>
+        Reads and controls MAX! thermostats through the MAX! Cube.<br/>
+        Leave the Cube address empty to let the plugin find the Cube on the network (UDP port 23272).<br/>
+        Pairing, rooms, names, week programs and other settings: with the MAX! software, or with this plugin's
+        own web page (port 8091, also in the menu Custom &gt; MAX). See the README for details.<br/>
+        <b>Web page:</b> <a href="#" onclick="var w = window.open('about:blank'); fetch('templates/MAX.json', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (d) { w.location = d.url; }).catch(function () { w.close(); alert('The web page is not running: set Pairing, rooms and names with to the web page'); }); return false;">open the MAX! rooms and devices page</a>
+        (http://&lt;local address of Domoticz&gt;:8091/, only on your own network)
+    </description>
     <params>
-        <param field="Address" label="Cube address" width="110px" required="true" default="192.168.0.1"/>
+        <param field="Address" label="Cube address (empty: find it)" width="110px" required="false" default=""/>
         <param field="Port" label="Cube port" width="50px" required="true" default="62910"/>
         <param field="Connection" label="Connection to Cube" width="400px" required="true">
             <options>
@@ -44,12 +53,19 @@
                 <option label="On" value="True"/>
             </options>
         </param>
+        <param field="Management" label="Pairing, rooms and names with" width="400px" required="true">
+            <options>
+                <option label="The MAX! software (set the connection to Off while using it)" value="Software" default="true"/>
+                <option label="This plugin's web page (port 8091, in Domoticz under Custom)" value="Web"/>
+            </options>
+        </param>
     </params>
 </plugin>
 """
 
 
 import glob
+import json
 import os
 import socket
 import time
@@ -57,6 +73,16 @@ import time
 import Domoticz
 from maxcube.cube import MaxCube
 from maxcube.connection import MaxCubeConnection, MaxCubePermanentConnection
+from maxcube import admin
+from maxcube.manager import Manager, overview
+from maxcube.webpage import PAGE, MENU_PAGE
+
+# Port of the web page for pairing and rooms (setting "Pairing, rooms and names with": web page)
+WEB_PORT = 8091
+MENU_PAGE_NAME = "MAX.html"   # in Domoticz's www/templates: shown in the menu "Custom"
+# Next to it: the page's address on the local network, for the links on the hardware page and in the menu.
+# Domoticz may be opened under another name (a domain on the internet), where port 8091 must never answer.
+LINK_FILE_NAME = "MAX.json"
 
 # Switch heat demand off when the Cube has given no data for this long
 CUBE_LOST_MINUTES = 30
@@ -71,6 +97,9 @@ COMMAND_MAX_ATTEMPTS = 30
 
 # Number of versions of the Cube configuration to keep in the folder "backups"
 BACKUPS_TO_KEEP = 20
+# The last record (C:) of every device ever paired, so that a device the Cube forgets gets its own
+# settings back when it is paired again; it outlives the rotation of the backups
+REMEMBERED_FILE = "devices.json"
 
 # The Cube's answer normally changes at least every 70 minutes (the longest quiet spell seen, at
 # night, in December 2026). Exactly the same answer for this long means its radio has stopped
@@ -86,6 +115,8 @@ RESTART_REPEAT_SECONDS = 6 * 3600
 AWAITING_SECONDS = 15 * 60
 # The Cube's UDP port for discovery and restart (the MAX! software uses it too)
 CUBE_UDP_PORT = 23272
+SCAN_REPEAT_SECONDS = 300      # search the network for the Cube at most every 5 min
+SCAN_AFTER_FAILURES = 2        # search when the Cube's address stops answering
 
 MODES = {0: (0, "Auto"), 10: (1, "Manual"), 20: (2, "Vacation"), 30: (3, "Boost")}
 
@@ -114,6 +145,38 @@ def restartCube(address, serial, timeout=3):
     return False
 
 
+def findCubes(serial=None, timeout=2):
+    """Find MAX! Cubes on the local network: a UDP broadcast "eQ3Max*", a zero byte, a serial number
+    ("**********" for any Cube) and "I". Every Cube answers with its serial number, from its own address.
+    Returns a list of (address, serial)."""
+    found = []
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            s.bind(("", CUBE_UDP_PORT))  # the Cube answers to this port
+        except OSError:
+            pass
+        s.settimeout(0.25)
+        wanted = (serial or "**********").encode("ascii")
+        s.sendto(b"eQ3Max*\x00" + wanted + b"I", ("255.255.255.255", CUBE_UDP_PORT))
+        for _ in range(int(timeout / 0.25)):  # short waits, so that other answers come in too
+            try:
+                data, sender = s.recvfrom(1024)
+            except socket.timeout:
+                continue
+            if data[:8] == b"eQ3MaxAp" and data[18:20] == b">I":
+                cube = (sender[0], data[8:18].decode("ascii", "replace"))
+                if (serial is None or cube[1] == serial) and cube not in found:
+                    found.append(cube)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return found
+
+
 class BasePlugin:
     enabled = False
     def __init__(self):
@@ -127,6 +190,7 @@ class BasePlugin:
         self.problems = {}          # rf address -> problem being followed
         self.savedConfig = None     # configuration in the newest backup
         self.backupError = None
+        self.rememberedLoaded = False
         self.pending = {}           # unit -> command not yet confirmed by the Cube
         self.lastStatus = None      # the Cube's last status line (L:)
         self.statusChangedAt = None # when that line last changed
@@ -136,11 +200,18 @@ class BasePlugin:
         self.restartSeen = False    # the first answer after a restart has been read
         self.devicesBeforeRestart = None
         self.cubeSerial = None
+        self.manager = Manager(clock=lambda: time.monotonic())
+        self.web = None             # Domoticz listener for the web page
+        self.webClients = {}        # open connections of browsers: Domoticz drops a connection nobody refers to
+        self.lastCube = None        # the last successful read, for the web page
+        self.address = None         # the Cube's address: from the settings, or found on the network
+        self.configured = None      # the address in the settings, None when empty
+        self.lastScan = None
 
 
     def readCube(self):
-        address, port = Parameters["Address"], int(Parameters["Port"])
-        if self.connectionMode == "Permanent":
+        address, port = self.cubeAddress(), int(Parameters["Port"])
+        if self.connectionMode == "Permanent" or self.manager.active:  # a change needs one open connection
             if self.connection is None:
                 self.connection = MaxCubePermanentConnection(address, port)
             timesOpened = self.connection.times_opened
@@ -153,6 +224,43 @@ class BasePlugin:
             self.closeConnection()  # a new connection also reads the configuration again
             raise Exception("Cube answered without any thermostat data, it may have lost its settings (see Restore in the README of this plugin)")
         return cube
+
+
+    def cubeAddress(self):
+        if self.address is None:
+            self.findCube()
+        if self.address is None:
+            raise Exception("no Cube found on the network. Set its address in the hardware settings, or allow UDP port "
+                            + str(CUBE_UDP_PORT) + " from the local network in the firewall")
+        return self.address
+
+
+    def findCube(self):
+        # Look for the Cube on the network: when no address is set, or when the set address stops answering
+        now = time.monotonic()
+        if self.lastScan is not None and now - self.lastScan < SCAN_REPEAT_SECONDS:
+            return
+        self.lastScan = now
+        cubes = findCubes(self.cubeSerial)
+        if not cubes:
+            if self.address is None:
+                Domoticz.Error("Searched the network for a MAX! Cube, but none answered. Trying again in " + str(SCAN_REPEAT_SECONDS // 60) + " min")
+            return
+        if len(cubes) > 1:
+            Domoticz.Error("Found " + str(len(cubes)) + " MAX! Cubes: " + ", ".join(a + " (" + n + ")" for a, n in cubes)
+                           + ". Using " + cubes[0][0] + "; set the address in the hardware settings to choose")
+        address, serial = cubes[0]
+        if address == self.address:
+            return
+        old, self.address = self.address, address
+        self.writeLink()
+        self.closeConnection()
+        self.connection = None
+        if old is None:
+            Domoticz.Status("Found the MAX! Cube " + serial + " at " + address + ". A fixed address in your router avoids the search")
+        else:
+            Domoticz.Status("The MAX! Cube " + serial + " has a new address: " + address + " (was " + old + "). Found it again; "
+                            + ("change the address in the hardware settings or leave it empty" if self.configured else "a fixed address in your router avoids the search"))
 
 
     def closeConnection(self):
@@ -175,9 +283,11 @@ class BasePlugin:
 
     def cubeFailed(self, e):
         self.cubeFailures += 1
+        if self.cubeFailures >= SCAN_AFTER_FAILURES and self.address is not None:
+            self.findCube()  # it may have a new address
         minutes = int((time.monotonic() - self.lastGoodRead) / 60)
         limit = max(CUBE_LOST_MINUTES, 2 * int(Parameters["Mode5"]) // 60)
-        Domoticz.Error("ALARM: no data from Cube " + Parameters["Address"] + ":" + Parameters["Port"] + " for " + str(minutes) + " min: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
+        Domoticz.Error("ALARM: no data from Cube " + str(self.address or "(not found)") + ":" + Parameters["Port"] + " for " + str(minutes) + " min: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
         if 255 in Devices and Devices[255].sValue == "On":
             if minutes >= limit:
                 Devices[255].Update(nValue=0, sValue="Off")
@@ -253,7 +363,7 @@ class BasePlugin:
             return
         self.devicesBeforeRestart = self.linkedDevices(cube)
         self.closeConnection()
-        confirmed = restartCube(Parameters["Address"], self.cubeSerial)
+        confirmed = restartCube(self.address, self.cubeSerial)
         Domoticz.Error("Restarting the Cube, because it still gives the same data"
                        + (" (it confirmed)" if confirmed else " (no confirmation received on UDP port " + str(CUBE_UDP_PORT) + ")"))
         self.lastRestart, self.restartSeen = now, False
@@ -279,7 +389,14 @@ class BasePlugin:
             room = cube.room_by_id(device.room_id) if device else None
             label = ("'" + str(device.name).strip() + "' in room '" + str(room.name if room else "Unknown") + "' (" + rf + ")") if device else rf
             Domoticz.Error("ALARM: after the restart the Cube has forgotten the pairing of " + label
-                           + ". Pair it again (with the MAX! software, or ask for help).")
+                           + ". " + self.repairHint())
+
+
+    def repairHint(self):
+        if self.web is not None:
+            return ("Restore it on the plugin's web page: click Restore, then put the device in pairing mode (radiator thermostat: hold Boost for 3 seconds);"
+                    " its room, links and settings come back.")
+        return "Pair it again with the MAX! software, or switch the plugin to its web page, which can restore it."
 
 
     def backupConfig(self, cube):
@@ -289,6 +406,9 @@ class BasePlugin:
                 return [line.strip() for line in text.splitlines() if line[:2] in ("M:", "C:")]
             folder = os.path.join(Parameters["HomeFolder"], "backups")
             config = configOf(cube.raw)
+            if not self.rememberedLoaded:
+                self.rememberedLoaded = True
+                self.loadRemembered(folder)
             if self.savedConfig is None:
                 files = sorted(glob.glob(os.path.join(folder, "cube_*.txt")))
                 if files:
@@ -304,11 +424,50 @@ class BasePlugin:
             self.savedConfig = config
             self.backupError = None
             Domoticz.Status("Cube configuration with " + str(len(cube.devices)) + " devices saved in " + name)
+            self.rememberDevices(config, time.strftime("%Y-%m-%d %H:%M"))
+            self.saveRemembered(folder)
             for old in sorted(glob.glob(os.path.join(folder, "cube_*.txt")))[:-BACKUPS_TO_KEEP]: os.remove(old)
         except Exception as e:
             if self.backupError != str(type(e)):  # report it once, not at every update
                 self.backupError = str(type(e))
                 Domoticz.Error("Could not save the Cube configuration: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
+
+
+    def rememberDevices(self, lines, saved):
+        paired = admin.paired_info(lines)
+        for line in lines:
+            if line.startswith("C:") and line[2:8].upper() in paired:
+                self.manager.remembered[line[2:8].upper()] = {"record": line.strip(), "saved": saved}
+
+
+    def loadRemembered(self, folder):
+        path = os.path.join(folder, REMEMBERED_FILE)
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.manager.remembered = json.load(f)
+            return
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except Exception as e:
+            Domoticz.Error("Could not read " + path + " (" + str(e) + "); making it again from the backups")
+        # First start with this version: learn the devices from the older backups, oldest first
+        self.manager.remembered = {}
+        for name in sorted(glob.glob(os.path.join(folder, "cube_*.txt"))):
+            base = os.path.basename(name)
+            saved = base[5:15] + " " + base[16:18] + ":" + base[18:20]
+            with open(name, encoding="utf-8") as f:
+                self.rememberDevices(f.read().splitlines(), saved)
+        if self.manager.remembered:
+            self.saveRemembered(folder)
+
+
+    def saveRemembered(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, REMEMBERED_FILE)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(self.manager.remembered, f, indent=1, sort_keys=True)
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
 
 
     def checkProblems(self, cube):
@@ -323,7 +482,7 @@ class BasePlugin:
                 reason = "has not reported to the Cube since the Cube started, its values in Domoticz are old (check the batteries)"
                 wait = AWAITING_SECONDS
             elif not EQ3device.reported and not EQ3device.linked:
-                reason = "is not linked with the Cube any more, its values in Domoticz are old (pair it again with the MAX! software)"
+                reason = "is not linked with the Cube any more, its values in Domoticz are old (" + self.repairHint().rstrip(".") + ")"
             elif not EQ3device.reported:
                 reason = "sends no data to the Cube, its values in Domoticz are old (check the batteries)"
             else:
@@ -442,12 +601,11 @@ class BasePlugin:
 
         # If device not found but wanted, create it
         if not DeviceFound and DeviceWanted:
-            # Check first available unit ID
-            availableID = 1
-            if Devices:
-                for device in Devices:
-                    if device > availableID: break
-                    else: availableID += 1
+            # First free unit number (Devices is not sorted: devices created while running come last)
+            availableID = next((unit for unit in range(1, 255) if unit not in Devices), None)
+            if availableID is None:
+                Domoticz.Error("No free unit number left for " + name + " - " + typename)
+                return
             # Create device
             Domoticz.Device(Name=name + " - " + typename, Unit=availableID, DeviceID=deviceid, Type=devicetype, Subtype=subtype, Switchtype=switchtype, Options=options, Image = image, Used=1).Create()
             if availableID in Devices:
@@ -513,6 +671,152 @@ class BasePlugin:
             Domoticz.Error("Error updating device " + typename + " for " + str(EQ3device.rf_address) + ": " + str(e) + " (Type: " + str(type(e).__name__) + ")")
 
 
+    # --- pairing, rooms and names through the plugin's web page -----------------------------
+
+    def startWeb(self):
+        wanted = Parameters.get("Management") == "Web" and self.connectionMode != "Off"
+        self.menuPage(wanted)
+        if not wanted:
+            return
+        try:
+            self.web = Domoticz.Connection(Name="MAX web page", Transport="TCP/IP", Protocol="HTTP", Port=str(WEB_PORT))
+            self.web.Listen()
+            Domoticz.Status("Web page for pairing, rooms and names: http://<this machine>:" + str(WEB_PORT) + "/ (also in the menu Custom > MAX)")
+        except Exception as e:
+            self.web = None
+            Domoticz.Error("The web page could not be started on port " + str(WEB_PORT) + ": " + str(e))
+
+
+    def menuPage(self, wanted):
+        # A page in Domoticz's www/templates appears in the menu "Custom"; remove it when not used
+        try:
+            folder = os.path.join(Parameters.get("StartupFolder", ""), "www", "templates")
+            path = os.path.join(folder, MENU_PAGE_NAME)
+            if not wanted:
+                for name in (path, os.path.join(folder, LINK_FILE_NAME)):
+                    if os.path.exists(name): os.remove(name)
+                return
+            if not os.path.isdir(folder): return
+            content = MENU_PAGE.replace("PORT", str(WEB_PORT))
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    if f.read() == content: return
+            with open(path, "w", encoding="utf-8") as f: f.write(content)
+            os.chmod(path, 0o644)
+        except Exception as e:
+            Domoticz.Error("Could not update the menu page: " + str(e))
+
+
+    def writeLink(self):
+        # The address of this machine on the local network: the one it uses to reach the Cube
+        if self.web is None: return
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.connect((self.address or "10.255.255.255", CUBE_UDP_PORT))  # sends nothing
+                url = "http://" + probe.getsockname()[0] + ":" + str(WEB_PORT) + "/"
+            finally:
+                probe.close()
+            path = os.path.join(Parameters.get("StartupFolder", ""), "www", "templates", LINK_FILE_NAME)
+            content = json.dumps({"url": url})
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    if f.read() == content: return
+            if not os.path.isdir(os.path.dirname(path)): return
+            with open(path, "w", encoding="utf-8") as f: f.write(content)
+            os.chmod(path, 0o644)
+            Domoticz.Status("Web page on the local network: " + url)
+        except Exception as e:
+            Domoticz.Error("Could not write the link to the web page: " + str(e))
+
+
+    def adminConnection(self):
+        # Changes go over one open connection, in both connection modes
+        if self.connection is None:
+            self.connection = MaxCubePermanentConnection(self.cubeAddress(), int(Parameters["Port"]))
+        if self.connection.socket is None:
+            self.connection.connect()
+        return self.connection
+
+
+    def runManager(self):
+        if self.manager.active:
+            try:
+                self.manager.step(self.adminConnection())
+            except Exception as e:
+                self.manager.messages.append(("Error", "MAX! change: no connection to the Cube: " + str(e)))
+                self.closeConnection()
+        for level, text in self.manager.take_messages():
+            getattr(Domoticz, level)(text)
+        if self.manager.finished:
+            self.manager.finished = False
+            self.closeConnection()  # the next read opens a new connection and reads the new configuration
+            if self.connectionMode != "Permanent": self.connection = None
+            self.devicesReady = False  # create Domoticz devices for newly paired devices
+            self.lastStatus = self.statusChangedAt = None  # a change is no frozen Cube
+            self.beats = self.skipbeats  # the next heartbeat reads and updates everything
+            try:
+                self.lastCube = self.readCube()  # the page shows the new configuration right away
+            except Exception as e:
+                Domoticz.Debug("Reading the Cube after a change failed: " + str(e))
+
+
+    def onMessage(self, Connection, Data):
+        try:
+            verb = str(Data.get("Verb", "GET")).upper()
+            path = str(Data.get("URL", "/")).split("?")[0]
+            body = Data.get("Data") or b""
+            if isinstance(body, bytes): body = body.decode("utf-8", "replace")
+            if path in ("/", "/index.html"):
+                return self.reply(Connection, PAGE, "text/html; charset=utf-8")
+            if path == "/api/state":
+                if self.manager.active: self.runManager()
+                return self.reply(Connection, self.pageState())
+            if verb != "POST":
+                return self.reply(Connection, {"error": "not found"}, status="404 Not Found")
+            request = json.loads(body or "{}")
+            if path == "/api/action":
+                if self.manager.active:
+                    return self.reply(Connection, {"error": "Another change is still running"})
+                if self.connectionMode == "Off":
+                    return self.reply(Connection, {"error": "The connection to the Cube is switched off in the settings"})
+                self.closeConnection()  # a new connection sends the Cube's current configuration (M:, C:)
+                try:
+                    connection = self.adminConnection()
+                except Exception as e:
+                    return self.reply(Connection, {"error": "No connection to the Cube: " + str(e)})
+                error = self.manager.start(connection.response, request)
+                self.runManager()
+                return self.reply(Connection, {"error": error} if error else {"ok": True})
+            if path == "/api/cancel":
+                self.manager.cancel()
+                self.runManager()
+                return self.reply(Connection, {"ok": True})
+            if path == "/api/forget":
+                self.manager.last = None
+                return self.reply(Connection, {"ok": True})
+            return self.reply(Connection, {"error": "not found"}, status="404 Not Found")
+        except Exception as e:
+            Domoticz.Error("Web page request failed: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
+            return self.reply(Connection, {"error": str(e)}, status="500 Internal Server Error")
+
+
+    def pageState(self):
+        cube = self.lastCube
+        devices = {d.rf_address: d for d in cube.devices} if cube else {}
+        state = overview(cube.raw if cube else "", devices, self.manager)
+        state["cube"] = {"address": self.address, "serial": self.cubeSerial, "found": self.configured is None}
+        return state
+
+
+    def reply(self, Connection, data, kind="application/json", status="200 OK"):
+        if not isinstance(data, str): data = json.dumps(data)
+        # As bytes: Domoticz takes the length of a text in characters, which cuts off a page with °, — or ×
+        data = data.encode("utf-8")
+        Connection.Send({"Status": status, "Headers": {"Content-Type": kind, "Cache-Control": "no-store", "Connection": "close"},
+                         "Data": data})
+
+
     def onStart(self):
         try:
             # Set heartbeat
@@ -526,9 +830,13 @@ class BasePlugin:
                 Domoticz.Debug("Debugging mode activated")
 
             self.connectionMode = Parameters.get("Connection") or "Periodic"
+            self.startWeb()
             if self.connectionMode == "Off":
                 Domoticz.Status("Connection to the Cube is switched off in the settings. Heat demand goes off after " + str(CUBE_LOST_MINUTES) + " min")
                 return
+            self.configured = (Parameters.get("Address") or "").strip() or None
+            self.address = self.configured
+            self.writeLink()
 
             # Read Cube for intialization of devices
             Domoticz.Debug("Reading e-Q3 MAX! devices from Cube...")
@@ -537,8 +845,9 @@ class BasePlugin:
                 Domoticz.Debug("Successfully connected to MAX! Cube during startup")
             except Exception as e:
                 Domoticz.Error("Error connecting to Cube during startup: " + str(e) + " (Type: " + str(type(e).__name__) + ")")
-                Domoticz.Error("Cube Address: " + Parameters["Address"] + ", Port: " + Parameters["Port"] + ". Devices are set up as soon as the Cube answers.")
+                Domoticz.Error("Cube address: " + str(self.address or "not found yet") + ", port: " + Parameters["Port"] + ". Devices are set up as soon as the Cube answers.")
                 return
+            self.lastCube = cube
             self.cubeWorks()
             self.setupDevices(cube)
 
@@ -596,6 +905,11 @@ class BasePlugin:
 
     def onStop(self):
         self.closeConnection()
+        if self.web is not None:
+            try: self.web.Disconnect()
+            except Exception: pass
+            self.web = None
+        self.webClients.clear()
 
 
     def onCommand(self, Unit, Command, Level, Hue):
@@ -629,6 +943,10 @@ class BasePlugin:
             if self.connectionMode == "Off":
                 self.connectionOff()
                 return
+            if self.manager.active:
+                self.runManager()
+                if self.manager.pairing:
+                    return  # the Cube listens for new devices: no reads in between
             #Cancel the rest of this function if this heartbeat needs to be skipped
             if self.beats < self.skipbeats:
                 Domoticz.Debug("Skipping heartbeat: " + str(self.beats))
@@ -650,6 +968,7 @@ class BasePlugin:
             except Exception as e:
                 self.cubeFailed(e)
                 return
+            self.lastCube = cube
             self.cubeWorks()
             if not self.devicesReady:
                 self.setupDevices(cube)
@@ -732,3 +1051,14 @@ def onHeartbeat():
     global _plugin
     _plugin.onHeartbeat()
 
+def onConnect(Connection, Status, Description):
+    global _plugin
+    _plugin.webClients[Connection.Name] = Connection
+
+def onMessage(Connection, Data):
+    global _plugin
+    _plugin.onMessage(Connection, Data)
+
+def onDisconnect(Connection):
+    global _plugin
+    _plugin.webClients.pop(Connection.Name, None)

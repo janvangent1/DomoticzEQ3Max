@@ -3,6 +3,8 @@
 
 Integrates the ELV/e-Q3 MAX! system into Domoticz (provided a MAX! Cube LAN gateway module is part of the system). Leaning heavily on the work of hackercowboy: https://github.com/hackercowboy/python-maxcube-api
 
+A full user manual with screenshots is in [docs/manual.pdf](docs/manual.pdf).
+
 ## Features
 The following features are currently impemented:
 * Automatically creates devices for all your wall mounted thermostats, radiator valves and door/window sensors.
@@ -36,15 +38,62 @@ This only reads, and tells which of these applies:
 
 `python3 cube_restore.py show` lists the contents of the newest backup. An older backup can be given as last argument.
 
+Besides these versions, the plugin keeps the last record of every device that was ever paired in `backups/devices.json` (0.11.0). That file is not limited to 20 versions, so the settings of a device stay known also long after it was lost. On its first start, the plugin fills it from the backups that are already there.
+
 ## A Cube that stops hearing its devices (0.10.0)
 Sometimes the Cube keeps answering, but its radio no longer receives: it passes on exactly the same data every time, so old valve positions can keep the heating on. The plugin notices when the Cube's status data has not changed at all for **2 hours** (normally it changes at least every 70 minutes, also at night). Then:
 1. `ALARM: the Cube has passed on exactly the same data for 120 min` is logged and the heat demand switch is turned off until new data arrives.
 2. With "Stay connected", the plugin closes the connection properly and opens a new one.
 3. If the data is still the same 10 minutes later (or at once with "Connect for every update"), the plugin **restarts the Cube** over the network (UDP port 23272, the same command the MAX! software uses). This is a restart, not a factory reset.
-4. Right after the restart the plugin compares the Cube's pairings with those from before. A Cube can come back with an older device list; every device it has forgotten is reported with `ALARM: after the restart the Cube has forgotten the pairing of ...`. Such a device must be paired again.
+4. Right after the restart the plugin compares the Cube's pairings with those from before. A Cube can come back with an older device list; every device it has forgotten is reported with `ALARM: after the restart the Cube has forgotten the pairing of ...`. Such a device must be paired again; with the plugin's web page that is one click and a button press on the device (see "Restoring a device the Cube has forgotten").
 5. When devices report again: `Recovered: the Cube passes on new data again after its restart`. If nothing changes within 15 minutes, the log asks to unplug the Cube's power for 10 seconds. The plugin restarts the Cube at most once every 6 hours.
 
 Just after a restart the Cube lists its devices without any values until each one has reported once, which takes a few minutes. The plugin keeps the last real values in Domoticz meanwhile, and reports a device only if it has not reported after 15 minutes.
+
+## Finding the Cube on the network (0.11.0)
+Leave "Cube address" empty and the plugin finds the Cube itself: it sends the same search message as the MAX! software (a UDP broadcast on port 23272) and uses the Cube that answers. It searches at start and then every 5 minutes until it has found one.
+
+With an address filled in, the plugin uses that address. If the Cube stops answering there twice in a row, the plugin searches for it by its serial number and moves on to its new address, with a message in the log. A fixed address for the Cube in your router avoids all searching.
+
+The answers of the Cube come in on UDP port 23272. If the machine running Domoticz has a firewall, allow that port from your local network, for example with ufw: `sudo ufw allow from 192.168.1.0/24 to any port 23272 proto udp`.
+
+If more than one Cube answers, the plugin uses the first one and names all of them in the log; then fill in the address of the one you want.
+
+## Managing the system without the MAX! software (0.11.0)
+The setting "Pairing, rooms and names with" chooses who manages the MAX! system:
+* **The MAX! software** (default): everything works as before. The plugin starts no web page. To use the MAX! software, set "Connection to Cube" to Off while you use it.
+* **This plugin's web page**: the plugin serves its own page on port 8091 and adds it to the Domoticz menu **Custom > MAX**. Open it as `http://<address of Domoticz>:8091/`, or with the link on the plugin's hardware page; that link always uses the address of Domoticz on the local network, also when Domoticz is opened under a domain name. The MAX! software is then no longer needed. The page is not started while "Connection to Cube" is Off.
+
+On the page you can:
+* **Pair a new device** into an existing or a new room. Click "Start pairing", then put the device in pairing mode within 60 seconds: hold the Boost button of a radiator thermostat or a wall thermostat for 3 seconds until a countdown appears; for a window contact or an Eco button see its manual. The plugin then puts it in the room list, gives it its room and links it with the other devices of the room (both ways), as the MAX! software does.
+* **Restore** a device the Cube has forgotten (for example after a restart of the Cube): see below.
+* **Fix room**: a device whose own record has another room number than the room list (the page says "the Cube's record says room N") gets its room again with one radio message, so that messages for that other room no longer reach it.
+* Set boost, **descaling** (day and hour), maximum valve and valve offset of **all radiator thermostats at once**, in the block "All radiator thermostats".
+* **Rename** devices and rooms, **move** a device to another room, **give a room** to a device that is paired but in no room, and **remove** a device (for example one that no longer exists).
+* Change the **settings of a room** (button "Settings"):
+  * comfort, eco, maximum and minimum temperature, and the open-window temperature and time;
+  * the **week program**: up to 13 switch points per day, with "copy to Mon-Fri", "copy to Sat-Sun" and "copy to every day";
+  * radiator thermostats: **boost** time and valve opening, the weekly **descaling** run (day and hour), the **maximum valve** opening and the **valve offset**, for one room or for all rooms;
+  * per thermostat the **temperature offset** (-3.5 to +3.5 °C), and for a wall thermostat whether it shows the measured temperature or the setpoint;
+  * **holiday**: a temperature until a date and time, in one room or in all rooms, and ending it early.
+
+The values come from the Cube's own records, so the page shows what the MAX! software would show. After a settings change the plugin reads those records again and logs whether the Cube stored the new values.
+
+Every change is a list of radio messages that the page shows step by step. Only one change runs at a time, and it can be stopped after the current step.
+
+**Radio time.** The Cube may transmit 1% of the time (36 seconds an hour), and the top of the page shows how much of that is used. When 75% or more is used, a change pauses 10 minutes before its next message, so that setpoints from Domoticz still get through. A message the Cube refuses is sent again 5 minutes later. To save radio time, the plugin sends a room setting once for the whole room, as the MAX! software does, and sends a week program only for the days that changed. If the devices of a room do not all have that room in their own records, it sends to each device instead, so that no device of another room is changed by mistake. Pairing keeps the Cube listening for 60 seconds only; the plugin reads nothing during that time.
+
+### Restoring a device the Cube has forgotten
+A Cube that restarts or loses power can come back with an older device list (seen on a real Cube). The devices themselves keep their settings and still consider themselves paired, but the Cube no longer accepts them. The page then shows "The Cube has forgotten N devices" at the top, with a **Restore** button for each.
+
+The Cube accepts a device only through the radio pairing that the device itself starts, so one action on the device remains necessary: click Restore, then put the device in pairing mode within 60 seconds. The plugin then puts everything else back:
+* the name and the room in the room list, the room in the device, and the links with the other devices of its room;
+* its settings: temperatures, offset, open-window settings, valve settings and the week program, from its last record in `backups/devices.json`. A device of which no record was ever saved gets the settings of another thermostat of its room (without the offset, which belongs to each device);
+* only what differs from what the Cube has after pairing is sent, and the plugin checks afterwards that the Cube stored it.
+
+The Domoticz devices keep their history, because the device keeps its address. A new device paired into a room with other thermostats gets that room's settings in the same way, as the MAX! software does.
+
+The page has no password: use it only on your own network, and never forward port 8091 in your router. If the machine running Domoticz has a firewall, allow the port from your local network, for example `sudo ufw allow from 192.168.1.0/24 to any port 8091 proto tcp`.
 
 ## Installation
 One of the easiest ways to install the plugin is by entering the following commands in a terminal to your machine running Domoticz (at least if this machine is a Raspberry Pi or something similar):
@@ -69,12 +118,14 @@ After installing or updating the plugin, always restart Domoticz. You can find t
 
 In the configuration screen of the plugin (under Settings > Hardware), the following settings need to be configured:
 
-* Fill in the IP address of your eQ-3 MAX! Cube
+* Fill in the IP address of your eQ-3 MAX! Cube, or leave it empty to let the plugin find it (see above)
 * Fill in the port number of your Cube. The default is 62910, there is no need to change this in most cases.
 * Select which  device types you want the plugin to create. Note that existing devices *will be deleted* if you select you don't want them anymore!
 * Specify the minimum valve percentage for which the heat demand switch should be turned on (1-100)
 * Choose a polling time. The default is 5 minutes, shorter periods can sometimes cause problems, the eQ-3 MAX! system doesn't seem to like too much traffic per hour.
 * Choose the debug mode, when debugging is on the plugin will be more verbose in the log.
+* Choose how to connect to the Cube (see "Connection to the Cube").
+* Choose who manages pairing, rooms, names and settings: the MAX! software or this plugin's web page (see above).
 
 
 ## More info
