@@ -15,6 +15,10 @@ from maxcube import admin
 DUTY_PAUSE_PERCENT = 75
 DUTY_WAIT_SECONDS = 10 * 60
 REFUSED_WAIT_SECONDS = 5 * 60
+# The Cube updates its records only when a device confirms a message, which can take a minute:
+# the check looks this many times, this far apart, before it reports a difference
+VERIFY_TRIES = 3
+VERIFY_WAIT_SECONDS = 60
 # After the Cube's own pairing time, wait this long for its answer before giving up
 PAIRING_GRACE_SECONDS = 10
 
@@ -448,12 +452,14 @@ class Manager:
         self.duty = duty
         if refused:
             current["state"] = "waiting"
-            job["waitUntil"] = now + REFUSED_WAIT_SECONDS
+            job["waitUntil"], job["waitReason"] = now + REFUSED_WAIT_SECONDS, "radio"
             self.log("Status", "MAX! change: the Cube refused '" + current["text"] + "' (radio time used " + str(duty)
                      + "%); trying again in " + str(REFUSED_WAIT_SECONDS // 60) + " min")
             return
-        if duty >= DUTY_PAUSE_PERCENT:
-            job["waitUntil"] = now + DUTY_WAIT_SECONDS
+        following = job["steps"][job["i"] + 1:]
+        if duty >= DUTY_PAUSE_PERCENT and any(s["kind"] in ("radio", "pair", "restore") for s in following):
+            # Pause only when more radio messages follow; checking the result uses no radio time
+            job["waitUntil"], job["waitReason"] = now + DUTY_WAIT_SECONDS, "radio"
             self.log("Status", "MAX! change: radio time used " + str(duty) + "%, pausing " + str(DUTY_WAIT_SECONDS // 60) + " min")
         self.advance(job, current)
 
@@ -520,6 +526,11 @@ class Manager:
             keys = [k for k, v in values.items() if have.get(k) != v]
             if keys:
                 wrong.append(names.get(rf, rf) + " (" + ", ".join(keys) + ")")
+        if wrong and job.get("verifyTries", 0) < VERIFY_TRIES:
+            job["verifyTries"] = job.get("verifyTries", 0) + 1
+            current["state"] = "waiting"
+            job["waitUntil"], job["waitReason"] = now + VERIFY_WAIT_SECONDS, "confirm"
+            return
         if wrong:
             self.log("Error", "MAX! change: the Cube passed the change on, but its records still have the old value for: "
                      + "; ".join(wrong) + ". The devices may have it anyway; check on the device.")
@@ -545,6 +556,7 @@ class Manager:
         return {"title": job["title"], "result": job["result"], "pairing": job.get("pairingSince") is not None,
                 "pairingLeft": max(0, int(admin.PAIRING_SECONDS - (self.clock() - job["pairingSince"]))) if job.get("pairingSince") is not None else None,
                 "waiting": max(0, int(job["waitUntil"] - self.clock())) if job["result"] is None else 0,
+                "waitReason": job.get("waitReason", "radio"),
                 "steps": [{"text": s["text"], "state": s["state"]} for s in job["steps"]], "log": job["log"][-20:]}
 
 

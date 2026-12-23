@@ -63,6 +63,14 @@ PAGE = r"""<!DOCTYPE html>
   .point select, .point input { padding:2px 4px; font-size:13px; }
   .tiny { padding:1px 7px; font-size:12px; }
   .daytools { display:flex; gap:6px; flex-wrap:wrap; margin-top:4px; }
+  .connstatus { padding:12px 16px 4px; font-size:14px; }
+  .connstatus .ok { color:#1a7f37; font-weight:600; } .connstatus .bad { color:#b42318; font-weight:600; }
+  .term { background:#0f1419; color:#c9d1d9; font:12px/1.5 Consolas, "Cascadia Mono", Menlo, monospace; height:340px;
+          overflow:auto; margin:8px 16px 6px; padding:8px 10px; border-radius:6px; }
+  .term div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+  .term div.open { white-space:pre-wrap; word-break:break-all; }
+  .term .t { color:#6e7681; } .term .out { color:#79c0ff; } .term .in { color:#a5d6a7; } .term .ev { color:#d2a8ff; }
+  .term .m { color:#8b949e; display:inline-block; min-width:25ch; }
 </style>
 </head>
 <body>
@@ -91,6 +99,13 @@ PAGE = r"""<!DOCTYPE html>
   </section>
   <section id="housebox" hidden></section>
   <div id="rooms"></div>
+  <section id="connbox">
+    <h2><span>Connection to the Cube</span><label class="muted" style="font-weight:normal;font-size:13px;display:flex;flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="termpause"> pause</label></h2>
+    <div class="connstatus" id="connstatus">…</div>
+    <div class="term" id="term"></div>
+    <div class="help" style="padding-top:0">Everything sent to the Cube (<span style="color:#1f6feb">&gt;</span>) and received from it
+      (<span style="color:#1a7f37">&lt;</span>) in the last 5 minutes. Click a line to see it whole.</div>
+  </section>
 </main>
 <dialog id="settings"></dialog>
 <script>
@@ -163,7 +178,8 @@ function render() {
     box.hidden = false;
     let head = "";
     if (job.pairing) head = "<div class='big'>Press the pairing button of the device now — " + job.pairingLeft + " s left</div>";
-    else if (!job.result && job.waiting) head = "<div class='big'>Waiting " + Math.ceil(job.waiting / 60) + " min for radio time</div>";
+    else if (!job.result && job.waiting) head = "<div class='big'>" + (job.waitReason === "confirm"
+      ? "Waiting for the devices to confirm (" + job.waiting + " s)" : "Waiting " + Math.ceil(job.waiting / 60) + " min for radio time") + "</div>";
     const result = job.result ? " — " + ({done: "finished", failed: "failed", cancelled: "stopped"}[job.result] || job.result) : " — running";
     box.innerHTML = "<h2><span>" + esc(job.title) + result + "</span>"
       + (state.job ? "<button id='cancel'>Stop after this step</button>" : "<button id='hidejob'>Close</button>") + "</h2>"
@@ -175,6 +191,7 @@ function render() {
 
   renderLost(busy);
   renderHouse(busy);
+  renderConnection();
   const sel = $("pairroom"), keep = sel.value;
   sel.innerHTML = state.rooms.map(r => "<option>" + esc(r.name) + "</option>").join("") + "<option value='__new'>New room…</option>";
   if (keep) sel.value = keep;
@@ -195,6 +212,67 @@ function render() {
   }
   $("rooms").innerHTML = html;
 }
+// --- connection status and traffic ---------------------------------------------------------------
+function ago(s) { return s < 90 ? s + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+function renderConnection() {
+  const c = state.connection;
+  if (!c) return;
+  const mode = {Permanent: "Stay connected", Periodic: "Connect for every update", Off: "Off"}[c.mode] || c.mode;
+  let health;
+  if (c.failures) health = "<span class='bad'>no answer</span> since " + ago(c.lastRead) + (c.error ? ": " + esc(c.error) : "");
+  else if (c.frozen) health = "<span class='bad'>the Cube passes on the same data</span> (" + esc(c.frozen) + ")";
+  else health = "<span class='ok'>working</span> · last read " + ago(c.lastRead);
+  $("connstatus").innerHTML = health + "<br><span class='muted'>Cube " + esc(c.address || "not found yet") + (c.serial ? " (" + esc(c.serial) + ")" : "")
+    + (c.found ? ", found on the network" : "") + " · " + esc(mode) + (c.mode === "Permanent" ? (c.open ? ", connection open" : ", connection closed") : "")
+    + " · reads every " + (c.interval >= 120 ? c.interval / 60 + " min" : c.interval + " s") + "</span>";
+}
+const MEANING = {"H:": "about the Cube", "M:": "room list", "C:": "record of a device", "L:": "status of all devices", "A:": "done",
+  "N:": "pairing result", "l:": "ask for the status", "s:": "radio message", "q:": "close the connection", "n:": "start pairing",
+  "m:": "save the room list", "t:": "remove a device"};
+function meaning(dir, text) {
+  const k = text.slice(0, 2);
+  if (k === "S:") {
+    const f = text.slice(2).split(",");
+    return "radio time used " + parseInt(f[0], 16) + "%, " + (f[1] === "1" ? "REFUSED" : "accepted");
+  }
+  if (k === "C:" && state) {
+    const rf = text.slice(2, 8).toUpperCase(), d = state.rooms.flatMap(r => r.devices).concat(state.unassigned).find(x => x.rf === rf);
+    return "record of " + (d && d.name ? d.name.trim() : rf);
+  }
+  return MEANING[k] || "";
+}
+let traffic = [], trafficSeq = 0;
+const opened = new Set();
+async function pollTraffic() {
+  try {
+    const r = await api("api/traffic?after=" + trafficSeq);
+    if (r.reset) traffic = [];
+    traffic = traffic.concat(r.entries);
+    trafficSeq = r.seq;
+    const cutoff = Date.now() / 1000 - 300;
+    traffic = traffic.filter(e => e[1] >= cutoff);
+    if (!$("termpause").checked) renderTraffic();
+  } catch (e) { /* the plugin may be restarting */ }
+  setTimeout(pollTraffic, 3000);
+}
+function renderTraffic() {
+  const box = $("term"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  box.innerHTML = traffic.map(([n, t, dir, text]) => {
+    const time = new Date(t * 1000).toLocaleTimeString([], {hour12: false}) + "." + String(Math.floor(t * 1000) % 1000).padStart(3, "0");
+    const cls = dir === ">" ? "out" : dir === "<" ? "in" : "ev", m = dir === "*" ? "" : meaning(dir, text);
+    return "<div data-n='" + n + "'" + (opened.has(n) ? " class='open'" : "") + "><span class='t'>" + time + "</span> <span class='" + cls + "'>"
+      + (dir === "*" ? "·" : esc(dir)) + "</span> " + (dir === "*" ? "" : "<span class='m'>" + esc(m) + "</span> ") + "<span class='" + cls + "'>" + esc(text) + "</span></div>";
+  }).join("") || "<span class='m'>Nothing in the last 5 minutes yet.</span>";
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+$("term").onclick = e => {
+  const line = e.target.closest("div[data-n]"); if (!line) return;
+  const n = +line.dataset.n;
+  opened.has(n) ? opened.delete(n) : opened.add(n);
+  line.classList.toggle("open");
+};
+$("termpause").onchange = () => { if (!$("termpause").checked) renderTraffic(); };
+
 async function refresh() {
   clearTimeout(timer);
   try { state = await api("api/state"); render(); } catch (e) { $("updated").textContent = "no answer from the plugin"; }
@@ -409,6 +487,7 @@ function saveWeek() {
   send({action: "week", room: editing.room.id, week: w});
 }
 refresh();
+pollTraffic();
 </script>
 </body>
 </html>

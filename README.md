@@ -69,6 +69,7 @@ On the page you can:
 * **Restore** a device the Cube has forgotten (for example after a restart of the Cube): see below.
 * **Fix room**: a device whose own record has another room number than the room list (the page says "the Cube's record says room N") gets its room again with one radio message, so that messages for that other room no longer reach it.
 * Set boost, **descaling** (day and hour), maximum valve and valve offset of **all radiator thermostats at once**, in the block "All radiator thermostats".
+* See the **connection to the Cube** at the bottom of the page: whether it works, when it was last read, why it fails, and every message sent to and received from the Cube in the last 5 minutes, with what each one means.
 * **Rename** devices and rooms, **move** a device to another room, **give a room** to a device that is paired but in no room, and **remove** a device (for example one that no longer exists).
 * Change the **settings of a room** (button "Settings"):
   * comfort, eco, maximum and minimum temperature, and the open-window temperature and time;
@@ -77,7 +78,7 @@ On the page you can:
   * per thermostat the **temperature offset** (-3.5 to +3.5 °C), and for a wall thermostat whether it shows the measured temperature or the setpoint;
   * **holiday**: a temperature until a date and time, in one room or in all rooms, and ending it early.
 
-The values come from the Cube's own records, so the page shows what the MAX! software would show. After a settings change the plugin reads those records again and logs whether the Cube stored the new values.
+The values come from the Cube's own records, so the page shows what the MAX! software would show. The Cube updates a record only when the device confirms a message, which can take a minute: after a change the plugin reads the records again after 1 and 3 minutes, and checks up to three times, a minute apart, whether the Cube stored the new values before it logs a difference.
 
 Every change is a list of radio messages that the page shows step by step. Only one change runs at a time, and it can be stopped after the current step.
 

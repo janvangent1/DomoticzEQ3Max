@@ -69,10 +69,11 @@ import json
 import os
 import socket
 import time
+import urllib.parse
 
 import Domoticz
 from maxcube.cube import MaxCube
-from maxcube.connection import MaxCubeConnection, MaxCubePermanentConnection
+from maxcube.connection import MaxCubeConnection, MaxCubePermanentConnection, traffic
 from maxcube import admin
 from maxcube.manager import Manager, overview
 from maxcube.webpage import PAGE, MENU_PAGE
@@ -83,6 +84,8 @@ MENU_PAGE_NAME = "MAX.html"   # in Domoticz's www/templates: shown in the menu "
 # Next to it: the page's address on the local network, for the links on the hardware page and in the menu.
 # Domoticz may be opened under another name (a domain on the internet), where port 8091 must never answer.
 LINK_FILE_NAME = "MAX.json"
+# After a change, read the Cube's records again this many seconds later (devices confirm late)
+REREAD_AFTER_CHANGE = (60, 180)
 
 # Switch heat demand off when the Cube has given no data for this long
 CUBE_LOST_MINUTES = 30
@@ -133,10 +136,12 @@ def restartCube(address, serial, timeout=3):
             pass  # in use: send anyway, only the confirmation is lost
         s.settimeout(timeout)
         s.sendto(b"eQ3Max*\x00" + serial.encode("ascii") + b"R", (address, CUBE_UDP_PORT))
+        traffic.add(">", "UDP to " + address + ": restart the Cube " + serial)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             data, sender = s.recvfrom(1024)
             if sender[0] == address and data[:8] == b"eQ3MaxAp" and data[18:20] == b">R":
+                traffic.add("<", "UDP from " + address + ": restart confirmed")
                 return True
     except (OSError, socket.timeout):
         pass
@@ -161,6 +166,7 @@ def findCubes(serial=None, timeout=2):
         s.settimeout(0.25)
         wanted = (serial or "**********").encode("ascii")
         s.sendto(b"eQ3Max*\x00" + wanted + b"I", ("255.255.255.255", CUBE_UDP_PORT))
+        traffic.add(">", "UDP broadcast: which MAX! Cube" + (" " + serial if serial else "s") + " are there?")
         for _ in range(int(timeout / 0.25)):  # short waits, so that other answers come in too
             try:
                 data, sender = s.recvfrom(1024)
@@ -170,6 +176,7 @@ def findCubes(serial=None, timeout=2):
                 cube = (sender[0], data[8:18].decode("ascii", "replace"))
                 if (serial is None or cube[1] == serial) and cube not in found:
                     found.append(cube)
+                    traffic.add("<", "UDP from " + cube[0] + ": MAX! Cube " + cube[1])
     except OSError:
         pass
     finally:
@@ -203,6 +210,8 @@ class BasePlugin:
         self.manager = Manager(clock=lambda: time.monotonic())
         self.web = None             # Domoticz listener for the web page
         self.webClients = {}        # open connections of browsers: Domoticz drops a connection nobody refers to
+        self.rereadAt = []          # when to read the Cube's records again after a change
+        self.lastError = None       # why the last read failed
         self.lastCube = None        # the last successful read, for the web page
         self.address = None         # the Cube's address: from the settings, or found on the network
         self.configured = None      # the address in the settings, None when empty
@@ -283,6 +292,7 @@ class BasePlugin:
 
     def cubeFailed(self, e):
         self.cubeFailures += 1
+        self.lastError = str(e) or type(e).__name__
         if self.cubeFailures >= SCAN_AFTER_FAILURES and self.address is not None:
             self.findCube()  # it may have a new address
         minutes = int((time.monotonic() - self.lastGoodRead) / 60)
@@ -755,6 +765,10 @@ class BasePlugin:
             self.devicesReady = False  # create Domoticz devices for newly paired devices
             self.lastStatus = self.statusChangedAt = None  # a change is no frozen Cube
             self.beats = self.skipbeats  # the next heartbeat reads and updates everything
+            # The Cube updates a record only when the device confirms, which can take a minute;
+            # read its records again later, so that the page shows the result without a reload
+            now = time.monotonic()
+            self.rereadAt = [now + REREAD_AFTER_CHANGE[0], now + REREAD_AFTER_CHANGE[1]]
             try:
                 self.lastCube = self.readCube()  # the page shows the new configuration right away
             except Exception as e:
@@ -769,9 +783,19 @@ class BasePlugin:
             if isinstance(body, bytes): body = body.decode("utf-8", "replace")
             if path in ("/", "/index.html"):
                 return self.reply(Connection, PAGE, "text/html; charset=utf-8")
+            # Answer first, then work: talking to the Cube takes seconds, and Domoticz may drop a
+            # browser's connection that waits that long ("No transport")
+            if path == "/api/traffic":
+                query = urllib.parse.parse_qs(str(Data.get("URL", "")).partition("?")[2])
+                after = int((query.get("after") or ["0"])[0])
+                reset = after > traffic.seq  # the plugin restarted: numbers begin again
+                entries = traffic.since(0 if reset else after)
+                return self.reply(Connection, {"seq": traffic.seq, "reset": reset,
+                                               "entries": [[n, round(t, 3), d, text] for n, t, d, text in entries]})
             if path == "/api/state":
+                self.reply(Connection, self.pageState())
                 if self.manager.active: self.runManager()
-                return self.reply(Connection, self.pageState())
+                return
             if verb != "POST":
                 return self.reply(Connection, {"error": "not found"}, status="404 Not Found")
             request = json.loads(body or "{}")
@@ -786,12 +810,14 @@ class BasePlugin:
                 except Exception as e:
                     return self.reply(Connection, {"error": "No connection to the Cube: " + str(e)})
                 error = self.manager.start(connection.response, request)
+                self.reply(Connection, {"error": error} if error else {"ok": True})
                 self.runManager()
-                return self.reply(Connection, {"error": error} if error else {"ok": True})
+                return
             if path == "/api/cancel":
                 self.manager.cancel()
+                self.reply(Connection, {"ok": True})
                 self.runManager()
-                return self.reply(Connection, {"ok": True})
+                return
             if path == "/api/forget":
                 self.manager.last = None
                 return self.reply(Connection, {"ok": True})
@@ -806,6 +832,12 @@ class BasePlugin:
         devices = {d.rf_address: d for d in cube.devices} if cube else {}
         state = overview(cube.raw if cube else "", devices, self.manager)
         state["cube"] = {"address": self.address, "serial": self.cubeSerial, "found": self.configured is None}
+        state["connection"] = {"mode": self.connectionMode, "address": self.address, "serial": self.cubeSerial,
+                               "found": self.configured is None,
+                               "open": self.connection is not None and self.connection.socket is not None,
+                               "lastRead": int(time.monotonic() - self.lastGoodRead), "failures": self.cubeFailures,
+                               "error": self.lastError if self.cubeFailures else None, "frozen": self.frozenStage,
+                               "interval": int(Parameters.get("Mode5") or 300)}
         return state
 
 
@@ -947,6 +979,11 @@ class BasePlugin:
                 self.runManager()
                 if self.manager.pairing:
                     return  # the Cube listens for new devices: no reads in between
+            if self.rereadAt and not self.manager.active and time.monotonic() >= self.rereadAt[0]:
+                self.rereadAt.pop(0)
+                self.closeConnection()  # a new connection makes the Cube send its records again
+                if self.connectionMode != "Permanent": self.connection = None
+                self.beats = self.skipbeats  # read now
             #Cancel the rest of this function if this heartbeat needs to be skipped
             if self.beats < self.skipbeats:
                 Domoticz.Debug("Skipping heartbeat: " + str(self.beats))

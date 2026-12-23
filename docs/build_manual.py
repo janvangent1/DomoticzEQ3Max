@@ -409,10 +409,18 @@ def content():
                    "room could reach devices of another room. The plugin then sends to each device separately.",
                    "Safety"),
               h2("Checking the result"),
-              p("After a settings change the plugin reads the Cube's records again and writes in the log whether "
-                "the Cube stored the new values:"),
+              p("The Cube updates its record of a device only when the device confirms a message, which can take "
+                "a minute. After a change the plugin reads the records again after 1 and 3 minutes, so the page "
+                "shows the result by itself, and checks up to three times, a minute apart, whether the Cube stored "
+                "the new values:"),
               code("MAX! change: the Cube stored the new settings"),
-              p("If a record still has the old value, the log names the device and the setting.")]
+              p("If a record still has the old value, the log names the device and the setting."),
+              h2("The connection to the Cube"),
+              p("At the bottom of the page, <b>Connection to the Cube</b> shows whether reading works, when the Cube "
+                "was last read and why it fails, and below that every message sent to the Cube (&gt;) and received "
+                "from it (&lt;) in the last 5 minutes, each with what it means: the status of all devices (L:), a "
+                "device's record (C:), a radio message (s:) and the Cube's answer with its radio time (S:). Click a "
+                "line to see it whole; <b>pause</b> stops the window from scrolling.")]
 
     # 8 -------------------------------------------------------------------------------------------
     story += [PageBreak(), h1("8. Alarms and self-repair"),
